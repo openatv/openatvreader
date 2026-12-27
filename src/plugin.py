@@ -9,13 +9,13 @@
 from Plugins.Plugin import PluginDescriptor
 
 
-def main(session, **kwargs):
-	from .ui import openATVMain
-	session.open(openATVMain)
-
-
 PLUGIN_NAME = "OpenATV Reader"
 PLUGIN_DESCRIPTION = "Das opena.tv Forum bequem auf dem TV mitlesen"
+
+
+def main(session, **kwargs):
+	from .ui import ATVReaderMain
+	session.open(ATVReaderMain)
 
 
 def menu(menuid, **kwargs):
@@ -23,12 +23,10 @@ def menu(menuid, **kwargs):
 
 
 def Plugins(**kwargs):
-	PLUGIN_NAME = "OpenATV Reader"
-	PLUGIN_DESCRIPTION = "Das opena.tv Forum bequem auf dem TV mitlesen"
 	return [PluginDescriptor(name=PLUGIN_NAME,
 				description=PLUGIN_DESCRIPTION,
 				where=[PluginDescriptor.WHERE_PLUGINMENU],
-				icon="plugin.png", fnc=main),
+				icon="icons/plugin.png", fnc=main),
 			PluginDescriptor(name=PLUGIN_NAME,
 				description=PLUGIN_DESCRIPTION,
 				where=[PluginDescriptor.WHERE_EXTENSIONSMENU],
