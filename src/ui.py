@@ -13,10 +13,11 @@ from os.path import dirname, exists, join
 from re import compile, split, sub
 from shutil import copy2, rmtree, which
 from struct import unpack
+from tempfile import mkdtemp
 from threading import Lock
 from urllib.parse import parse_qs, urlparse
 
-from enigma import BT_KEEP_ASPECT_RATIO, BT_SCALE, detectImageType, ePicLoad, ePoint, eServiceReference, eSize, eTimer, getDesktop
+from enigma import BT_KEEP_ASPECT_RATIO, BT_SCALE, detectImageType, ePicLoad, ePoint, eServiceReference, eSize, eTimer
 from Components.ActionMap import ActionMap, NumberActionMap
 from Components.ConditionalWidget import BlinkingWidget
 from Components.Console import Console
@@ -29,7 +30,7 @@ from Screens.LogManager import LogManagerViewLog
 from Screens.MessageBox import MessageBox
 from Screens.Screen import Screen
 from Tools.BoundFunction import boundFunction
-from Tools.Directories import SCOPE_CONFIG, SCOPE_PLUGINS, resolveFilename
+from Tools.Directories import resolveFilename, SCOPE_CONFIG, SCOPE_PLUGINS
 from Tools.LoadPixmap import LoadPixmap
 from twisted.internet.reactor import callFromThread, callInThread
 
@@ -37,131 +38,136 @@ from . import __version__
 from .forumparser import fparser, fpglobals
 
 
-class ATVglobals:
+class ATVGlobals:
 	VERSION = f"v{__version__}"
-	AVATARPATH = "/tmp/avatare"
-	IMAGEPATH = "/tmp/avatare/postimages"  # images of posts, removed together with the avatars
-	PLUGINPATH = resolveFilename(SCOPE_PLUGINS, "Extensions/OpenATVreader/")
+	PLACE_HOLDER = "{iconspath}"
+	ICONS_PATH = resolveFilename(SCOPE_PLUGINS, "Extensions/OpenATVreader/icons")
+	AVATAR_PATH = mkdtemp(prefix="openatvreader-")
+	IMAGE_PATH = join(AVATAR_PATH, "postimages")  # images of posts, removed together with the avatars
 	FAVORITEN = resolveFilename(SCOPE_CONFIG, "openatvreader_fav.dat")
-	RESOLUTION = "fHD" if getDesktop(0).size().width() > 1300 else "HD"
 	POSTSPERMAIN = 5  # quantity of post in view 'latest posts'
 	POSTSPERTHREAD = 20  # quantity of post in view 'thread'
 	MODULE_NAME = __name__.split(".")[-2]
+	PLEASE_WAIT = "bitte warten..."
 
 
-atvglobals = ATVglobals
+atvglobals = ATVGlobals
 
 
-class ATVhelper(Screen):
-	def handleAvatar(self, widget, pixUrl, callback=None):
-		avatarPix, urlFileName, filePath = None, "", join(atvglobals.AVATARPATH, "unknown.png")
-		if pixUrl:
-			if pixUrl.startswith("./"):  # in case it's an plugin avatar ('unknown.png' and 'user_stat.png')
-				filePath = join(atvglobals.AVATARPATH, pixUrl.replace("./", ""))
+class ATVHelper(Screen):
+	avatar_dl_list: list[str]
+
+	def handle_avatar(self, widget, pix_url: str, callback=None):
+		avatar_pix = None
+		url_file_name = ""
+		file_path: str = join(atvglobals.AVATAR_PATH, "unknown.png")
+		if pix_url:
+			if pix_url.startswith("./"):  # in case it's an plugin avatar ('unknown.png' and 'user_stat.png')
+				file_path = join(atvglobals.AVATAR_PATH, pix_url.replace("./", ""))
 			else:
-				urlFileName = f"{pixUrl[pixUrl.rfind('?avatar=') + 8:]}"
-				if urlFileName:  # possibly the file name had to be renamed according to the correct image type
-					picsList = glob(join(atvglobals.AVATARPATH, f"{urlFileName.split('.')[0]}.*"))
-					filePath = picsList[0] if picsList else ""  # use first hit found
-		if filePath and exists(filePath):
+				url_file_name = f"{pix_url[pix_url.rfind("?avatar=") + 8:]}"
+				if url_file_name:  # possibly the file name had to be renamed according to the correct image type
+					pics_list = glob(join(atvglobals.AVATAR_PATH, f"{url_file_name.split(".")[0]}.*"))
+					file_path = pics_list[0] if pics_list else ""  # use first hit found
+		if file_path and exists(file_path):
 			try:
-				avatarPix = LoadPixmap(cached=True, path=filePath)
+				avatar_pix = LoadPixmap(cached=True, path=file_path)
 			except Exception as error:  # noqa: BLE001 - a broken avatar file must not stop the plugin
 				print(f"[{atvglobals.MODULE_NAME}] ERROR in module 'handleAvatar': {error}!")
-			if pixUrl in self.avatarDLlist:
-				self.avatarDLlist.remove(pixUrl)
-		elif pixUrl not in self.avatarDLlist:  # avoid multiple threaded downloads of equal avatars
-			self.avatarDLlist.append(pixUrl)
-			if callback and urlFileName:
-				callInThread(callback, widget, pixUrl, join(atvglobals.AVATARPATH, urlFileName))
-		return avatarPix, filePath
+			if pix_url in self.avatar_dl_list:
+				self.avatar_dl_list.remove(pix_url)
+		elif pix_url not in self.avatar_dl_list:  # avoid multiple threaded downloads of equal avatars
+			self.avatar_dl_list.append(pix_url)
+			if callback and url_file_name:
+				callInThread(callback, widget, pix_url, join(atvglobals.AVATAR_PATH, url_file_name))
+		return avatar_pix, file_path
 
-	def downloadAvatar(self, url, filePath):  # file extensions in url could be wrong
-		errMsg, binaryData = fparser.getBinaryData(url)
-		if errMsg:
-			print(f"[{atvglobals.MODULE_NAME}] ERROR in module downloadAvatar': {errMsg}!")
-			errText = f"Der OpenA.TV Server ist zur Zeit nicht erreichbar.\n{errMsg}"
-			self.session.open(MessageBox, errText, MessageBox.TYPE_INFO, timeout=30, close_on_any_key=True)
+	def download_avatar(self, url, file_path):  # file extensions in url could be wrong
+		err_msg, binary_data = fparser.getBinaryData(url)
+		if err_msg:
+			print(f"[{atvglobals.MODULE_NAME}] ERROR in module downloadAvatar': {err_msg}!")
+			err_text = f"Der OpenA.TV Server ist zur Zeit nicht erreichbar.\n{err_msg}"
+			self.session.open(MessageBox, err_text, MessageBox.TYPE_INFO, timeout=30, close_on_any_key=True)
 			return
-		if binaryData:
+		if binary_data:
 			try:
-				with open(filePath, "wb") as f:
-					f.write(binaryData)
-			except OSError as errMsg:
-				print(f"[{atvglobals.MODULE_NAME}] ERROR in module 'downloadAvatar': {errMsg}!")
-				self.session.open(MessageBox, errMsg, MessageBox.TYPE_INFO, timeout=30, close_on_any_key=True)
-			fileParts = filePath.split(".")
-			extension = {0: "png", 1: "jpg", 3: "gif", 4: "svg", 5: "webp"}.get(detectImageType(filePath), fileParts[1])
-			if extension != fileParts[1]:  # Some avatars could be incorrectly listed in 'url' as .GIF although they are .JPG or .PNG
-				newFname = f"{fileParts[0]}.{extension}"
-				rename(filePath, newFname)  # rename with correct extension
+				with open(file_path, "wb") as f:
+					f.write(binary_data)
+			except OSError as err_msg:
+				print(f"[{atvglobals.MODULE_NAME}] ERROR in module 'downloadAvatar': {err_msg}!")
+				self.session.open(MessageBox, err_msg, MessageBox.TYPE_INFO, timeout=30, close_on_any_key=True)
+			file_parts = file_path.split(".")
+			extension = {0: "png", 1: "jpg", 3: "gif", 4: "svg", 5: "webp"}.get(detectImageType(file_path), file_parts[1])
+			if extension != file_parts[1]:  # Some avatars could be incorrectly listed in 'url' as .GIF although they are .JPG or .PNG
+				new_fname = f"{file_parts[0]}.{extension}"
+				rename(file_path, new_fname)  # rename with correct extension
 
-	def cacheName(self, url):  # unique file name for the cache of downloaded files
+	def cache_name(self, url):  # unique file name for the cache of downloaded files
 		return sha256(url.encode()).hexdigest()
 
-	def findPostImage(self, url):
-		picsList = glob(join(atvglobals.IMAGEPATH, f"{self.cacheName(url)}.*"))
-		picsList = [pic for pic in picsList if not pic.endswith(".tmp")]
-		return picsList[0] if picsList else ""
+	def find_post_image(self, url):
+		pics_list = glob(join(atvglobals.IMAGE_PATH, f"{self.cache_name(url)}.*"))
+		pics_list = [pic for pic in pics_list if not pic.endswith(".tmp")]
+		return pics_list[0] if pics_list else ""
 
-	def findVideoThumb(self, url):
-		filePath = join(atvglobals.IMAGEPATH, f"{self.cacheName(url)}_video.jpg")
-		return filePath if exists(filePath) else ""
+	def find_video_thumb(self, url):
+		file_path = join(atvglobals.IMAGE_PATH, f"{self.cache_name(url)}_video.jpg")
+		return file_path if exists(file_path) else ""
 
-	def createVideoThumb(self, url, callback, seek="3"):  # grabs a frame of the video with ffmpeg (fetches only the needed parts), calls callback(errMsg, filePath)
+	def create_video_thumb(self, url, callback, seek="3"):  # grabs a frame of the video with ffmpeg (fetches only the needed parts), calls callback(errMsg, filePath)
 		ffmpeg = which("ffmpeg")
 		if not ffmpeg:
 			callback("ffmpeg ist nicht installiert", "")
 			return
-		filePath = join(atvglobals.IMAGEPATH, f"{self.cacheName(url)}_video.jpg")
+		file_path = join(atvglobals.IMAGE_PATH, f"{self.cache_name(url)}_video.jpg")
 		try:
-			makedirs(atvglobals.IMAGEPATH, exist_ok=True)
+			makedirs(atvglobals.IMAGE_PATH, mode=0o700, exist_ok=True)
 		except OSError as error:
 			callback(str(error), "")
 			return
 		if not hasattr(self, "thumbConsole"):
-			self.thumbConsole = Console()
-		cmd = [ffmpeg, ffmpeg, "-nostdin", "-loglevel", "error", "-y", "-rw_timeout", "20000000", "-ss", seek, "-i", url, "-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "3", filePath]
-		self.thumbConsole.ePopen(cmd, self.videoThumbFinished, (url, callback, seek, filePath))
+			self.thumb_console = Console()
+		cmd = [ffmpeg, ffmpeg, "-nostdin", "-loglevel", "error", "-y", "-rw_timeout", "20000000", "-ss", seek, "-i", url, "-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "3", file_path]
+		self.thumb_console.ePopen(cmd, self.video_thumb_finished, (url, callback, seek, file_path))
 
-	def videoThumbFinished(self, data, retVal, extraArgs):
-		url, callback, seek, filePath = extraArgs
+	def video_thumb_finished(self, data, ret_val, extra_args):
+		url, callback, seek, file_path = extra_args
 		if getattr(self, "closed", False):  # screen was closed meanwhile (ffmpeg got killed)
 			return
-		if retVal == 0 and exists(filePath):
-			callback("", filePath)
+		if ret_val == 0 and exists(file_path):
+			callback("", file_path)
 		elif seek != "0":  # e.g. a video shorter than 3 seconds: take the first frame
-			self.createVideoThumb(url, callback, "0")
+			self.create_video_thumb(url, callback, "0")
 		else:
-			callback(data.strip() or f"ffmpeg returncode {retVal}", "")
+			callback(data.strip() or f"ffmpeg returncode {ret_val}", "")
 
-	def downloadPostImage(self, url):  # returns (errMsg, filePath)
-		errMsg, binaryData = "", b""
+	def download_post_image(self, url):  # returns (errMsg, filePath)
+		err_msg, binary_data = "", b""
 		for _ in range(2):  # external image hosts are sometimes slow, so try twice with a longer timeout
-			errMsg, binaryData = fparser.getBinaryData(url, timeout=(10, 20), checkStatus=True)
-			if not errMsg:
+			err_msg, binary_data = fparser.getBinaryData(url, timeout=(10, 20), checkStatus=True)
+			if not err_msg:
 				break
-		if errMsg or not binaryData:
-			return errMsg or "keine Daten erhalten", ""
-		tempPath = join(atvglobals.IMAGEPATH, f"{self.cacheName(url)}.tmp")
+		if err_msg or not binary_data:
+			return err_msg or "keine Daten erhalten", ""
+		temp_path = join(atvglobals.IMAGE_PATH, f"{self.cache_name(url)}.tmp")
 		try:
-			makedirs(atvglobals.IMAGEPATH, exist_ok=True)
-			with open(tempPath, "wb") as f:
-				f.write(binaryData)
-			extension = {0: "png", 1: "jpg", 3: "gif", 4: "svg", 5: "webp"}.get(detectImageType(tempPath))
+			makedirs(atvglobals.IMAGE_PATH, mode=0o700, exist_ok=True)
+			with open(temp_path, "wb") as f:
+				f.write(binary_data)
+			extension = {0: "png", 1: "jpg", 3: "gif", 4: "svg", 5: "webp"}.get(detectImageType(temp_path))
 			if not extension:
 				return "unbekanntes Bildformat", ""
-			filePath = tempPath.replace(".tmp", f".{extension}")
-			rename(tempPath, filePath)
-			return "", filePath
+			file_path = temp_path.replace(".tmp", f".{extension}")
+			rename(temp_path, file_path)
+			return "", file_path
 		except OSError as error:
 			return str(error), ""
 
-	def getImageSize(self, filePath):  # reads (width, height) from the image header, (0, 0) if unknown
-		if not filePath:
+	def get_image_size(self, file_path):  # reads (width, height) from the image header, (0, 0) if unknown
+		if not file_path:
 			return 0, 0
 		try:
-			with open(filePath, "rb") as f:
+			with open(file_path, "rb") as f:
 				data = f.read()
 			if data[:8] == b"\x89PNG\r\n\x1a\n":
 				return unpack(">II", data[16:24])
@@ -194,14 +200,14 @@ class ATVhelper(Screen):
 			print(f"[{atvglobals.MODULE_NAME}] ERROR in module 'getImageSize': {error}!")
 		return 0, 0
 
-	def loadScaledPixmap(self, filePath, width, height):  # decodes the image directly in the needed size (saves memory)
-		if not filePath:
+	def load_scaled_pixmap(self, file_path, width, height):  # decodes the image directly in the needed size (saves memory)
+		if not file_path:
 			return None
-		picLoad = ePicLoad()
-		picLoad.setPara((width, height, 1, 1, False, 1, "#00000000"))
-		return picLoad.getData() if picLoad.startDecode(filePath, 0, 0, False) == 0 else None
+		pic_load = ePicLoad()
+		pic_load.setPara((width, height, 1, 1, False, 1, "#00000000"))
+		return pic_load.getData() if pic_load.startDecode(file_path, 0, 0, False) == 0 else None
 
-	def playVideo(self, url, videotitle, description):
+	def play_video(self, url, videotitle, description):
 		sref = eServiceReference(4097, 0, url)
 		sref.setName(f"{videotitle} - {description}" if len(f"{videotitle} - {description}") < 30 else videotitle)
 		try:
@@ -209,14 +215,17 @@ class ATVhelper(Screen):
 		except TypeError:  # in case the image doesn't support 'fromMovieSelection'
 			self.session.open(MoviePlayer, sref)
 
-	def showPic(self, widget, filePath, show=True, scale=True):
+	def show_pic(self, widget, file_path, show=True, scale=True):
 		if scale:
 			widget.instance.setPixmapScaleFlags(BT_SCALE | BT_KEEP_ASPECT_RATIO)
-		widget.instance.setPixmapFromFile(filePath, True)
+		widget.instance.setPixmapFromFile(file_path, True)
 		if show:
 			widget.show()
 
-	def favoriteExists(self, session, favname, favlink):
+	def get_iconpath(self, icon_name):
+		return join(atvglobals.ICONS_PATH, f"{icon_name}.png")
+
+	def favorite_exists(self, session, favname, favlink):
 		self.session = session
 		favfound = False
 		if favname and favlink and exists(atvglobals.FAVORITEN):
@@ -226,102 +235,102 @@ class ATVhelper(Screen):
 						if favlink in line:
 							favfound = True
 							break
-			except OSError as errMsg:
-				self.session.open(MessageBox, f"Favoriten konnten nicht gelesen werden:\n'{errMsg}'", type=MessageBox.TYPE_INFO, timeout=2, close_on_any_key=True)
+			except OSError as err_msg:
+				self.session.open(MessageBox, f"Favoriten konnten nicht gelesen werden:\n'{err_msg}'", type=MessageBox.TYPE_INFO, timeout=2, close_on_any_key=True)
 		return favfound
 
-	def writeFavorite(self, session, favname, favlink):
+	def write_favorite(self, session, favname, favlink):
 		self.session = session
 		if favname and favlink and exists(atvglobals.FAVORITEN):
 			try:
 				with open(atvglobals.FAVORITEN, "a") as f:
 					f.write(f"{favname}\t{favlink}{linesep}")
-			except OSError as errMsg:
-				self.session.open(MessageBox, f"Favoriten konnten nicht geschrieben werden:\n'{errMsg}'", type=MessageBox.TYPE_INFO, timeout=2, close_on_any_key=True)
+			except OSError as err_msg:
+				self.session.open(MessageBox, f"Favoriten konnten nicht geschrieben werden:\n'{err_msg}'", type=MessageBox.TYPE_INFO, timeout=2, close_on_any_key=True)
 
 
 class BlinkingLabel(Label, BlinkingWidget):
-	def __init__(self, text=''):
+	def __init__(self, text=""):
 		Label.__init__(self, text=text)
 		BlinkingWidget.__init__(self)
 
 
-class getNumber(ATVhelper):
+class GetNumber(ATVHelper):
 	skin = """
-	<screen name="getNumber" position="center,center" size="150,100" backgroundColor="#1A0F0F0F" flags="wfNoBorder" resolution="1280,720" title=" ">
+	<screen name="GetNumber" position="center,center" size="150,100" backgroundColor="#1A0F0F0F" flags="wfNoBorder" resolution="1280,720" title=" ">
 		<widget source="number" render="Label" position="center,center" size="150,100" font="Regular;44" halign="center" valign="center" transparent="1" zPosition="1" />
-		<ePixmap position="113,73" size="35,25" pixmap="/usr/lib/enigma2/python/Plugins/Extensions/OpenATVreader/icons/keypad_HD.png" alphatest="blend" zPosition="1" />
+		<ePixmap position="113,73" size="35,25" pixmap="{iconspath}/keypad.png" alphatest="blend" scaleFlags="1" zPosition="1" />
 	</screen>"""
 
 	def __init__(self, session, number):
-		if atvglobals.RESOLUTION == "fHD":
-			self.skin = self.skin.replace("_HD.png", "_fHD.png")
+		self.skin = self.skin.replace(atvglobals.PLACE_HOLDER, atvglobals.ICONS_PATH)
 		Screen.__init__(self, session)
 		self.field = str(number)
 		self["version"] = StaticText(atvglobals.VERSION)
 		self["headline"] = StaticText()
 		self["number"] = StaticText(self.field)
-		self['actions'] = NumberActionMap(['NumberActions', 'OkCancelActions'], {
-			"ok": self.keyOK,
-			"cancel": self.quit,
-			"1": self.keyNumber,
-			"2": self.keyNumber,
-			"3": self.keyNumber,
-			"4": self.keyNumber,
-			"5": self.keyNumber,
-			"6": self.keyNumber,
-			"7": self.keyNumber,
-			"8": self.keyNumber,
-			"9": self.keyNumber,
-			"0": self.keyNumber
+		self["actions"] = NumberActionMap([
+			"NumberActions",
+			"OkCancelActions"], {
+				"ok": self.key_ok,
+				"cancel": self.quit,
+				"1": self.key_number,
+				"2": self.key_number,
+				"3": self.key_number,
+				"4": self.key_number,
+				"5": self.key_number,
+				"6": self.key_number,
+				"7": self.key_number,
+				"8": self.key_number,
+				"9": self.key_number,
+				"0": self.key_number
 		})
-		self.Timer = eTimer()
-		self.Timer.callback.append(self.keyOK)
-		self.Timer.start(2000, True)
+		self.timer = eTimer()
+		self.timer.callback.append(self.key_ok)
+		self.timer.start(2000, True)
 
-	def keyNumber(self, number):
-		self.Timer.start(2000, True)
+	def key_number(self, number):
+		self.timer.start(2000, True)
 		self.field = f"{self.field}{number}"
 		self["number"].setText(self.field)
 		if len(self.field) >= 4:
-			self.keyOK()
+			self.key_ok()
 
-	def keyOK(self):
-		self.Timer.stop()
+	def key_ok(self):
+		self.timer.stop()
 		self.close(int(self["number"].getText()))
 
 	def quit(self):
-		self.Timer.stop()
+		self.timer.stop()
 		self.close(0)
 
 
-class openATVFav(ATVhelper):
+class ATVReaderFav(ATVHelper):
 	skin = """
-	<screen name="openATVFav" position="center,center" size="966,546" backgroundColor="#1A0F0F0F" resolution="1280,720" title=" ">
-		<ePixmap position="10,10" size="300,50" pixmap="/usr/lib/enigma2/python/Plugins/Extensions/OpenATVreader/icons/openATV_HD.png" alphatest="blend" zPosition="1" />
+	<screen name="ATVReaderFav" position="center,center" size="966,546" backgroundColor="#1A0F0F0F" resolution="1280,720" title=" ">
+		<ePixmap position="10,10" size="300,50" pixmap="{iconspath}/openATV.png" alphatest="blend" scaleFlags="1" zPosition="1" />
 		<widget source="version" render="Label" position="290,36" size="43,21" font="Regular;16" halign="left" valign="center" foregroundColor="grey" backgroundColor="#1A0F0F0F" transparent="1" zPosition="1" />
 		<widget source="headline" render="Label" position="330,28" size="630,30" font="Regular;24" halign="left" valign="center" wrap="ellipsis" backgroundColor="#1A0F0F0F" transparent="1" zPosition="1" />
-		<ePixmap position="13,66" size="940,1" pixmap="/usr/lib/enigma2/python/Plugins/Extensions/OpenATVreader/icons/line_HD.png" zPosition="1" />
+		<eLabel position="13,66" size="940,1" backgroundColor="#00C5C5C5" zPosition="1" />
 		<widget source="favMenu" render="Listbox" position="13,73" size="940,420" scrollbarMode="showOnDemand" backgroundColor="#1A0F0F0F" transparent="1" zPosition="1">
 			<convert type="TemplatedMultiContent">
 				{"template": [
-				MultiContentEntryText(pos=(0,0), size=(1200,30), font=0, color="grey" , color_sel="white" , flags=RT_HALIGN_LEFT, text=0)# favorite
+				MultiContentEntryText(pos=(0,0), size=(1200,30), font=0, color="grey", color_sel="white" , flags=RT_HALIGN_LEFT, text=0)  # favorite
 				],
 				"fonts": [gFont("Regular",22)],
 				"itemHeight":30
 				}
 			</convert>
 		</widget>
-		<ePixmap pixmap="/usr/lib/enigma2/python/Plugins/Extensions/OpenATVreader/icons/key_red_HD.png" position="14,502" size="26,38" alphatest="blend" />
-		<ePixmap pixmap="/usr/lib/enigma2/python/Plugins/Extensions/OpenATVreader/icons/key_blue_HD.png" position="644,502" size="26,38" alphatest="blend" />
+		<eLabel name="button_red" position="14,502" size="10,38" backgroundColor="#00821c17,#00fe0000,vertical" zPosition="1" />
+		<eLabel name="button_blue" position="644,502" size="10,38" backgroundColor="#101093,#4040ff,vertical" zPosition="1" />
 		<widget source="key_red" render="Label" position="36,502" size="180,38" zPosition="1" valign="center" font="Regular;18" halign="left" foregroundColor="#00b3b3b3" backgroundColor="#1A0F0F0F" transparent="1" />
 		<widget source="key_blue" render="Label" position="666,502" size="180,38" zPosition="1" valign="center" font="Regular;18" halign="left" foregroundColor="#00b3b3b3" backgroundColor="#1A0F0F0F" transparent="1" />
 	</screen>"""
 
-	def __init__(self, session, threadLinks):
-		self.threadLinks = threadLinks
-		if atvglobals.RESOLUTION == "fHD":
-			self.skin = self.skin.replace("_HD.png", "_fHD.png")
+	def __init__(self, session, thread_links):
+		self.thread_links = thread_links
+		self.skin = self.skin.replace(atvglobals.PLACE_HOLDER, atvglobals.ICONS_PATH)
 		Screen.__init__(self, session)
 		self.count = 0
 		self.favlist = []
@@ -331,17 +340,20 @@ class openATVFav(ATVhelper):
 		self["key_red"] = StaticText("Favorit entfernen")
 		self["key_blue"] = StaticText("Startseite")
 		self["favMenu"] = List([])
-		self["actions"] = ActionMap(["OkCancelActions", "DirectionActions", "ColorActions"], {
-			"ok": self.keyOk,
-			"cancel": self.keyExit,
-			"down": self.keyPageDown,
-			"up": self.keyPageUp,
-			"red": self.keyRed,
-			"blue": self.keyBlue
+		self["actions"] = ActionMap([
+			"OkCancelActions",
+			"DirectionActions",
+			"ColorActions"], {
+				"ok": self.key_ok,
+				"cancel": self.key_exit,
+				"down": self.key_page_down,
+				"up": self.key_page_up,
+				"red": self.key_red,
+				"blue": self.key_blue
 		}, -1)
-		self.onLayoutFinish.append(self.makeFav)
+		self.onLayoutFinish.append(self.make_fav)
 
-	def makeFav(self):
+	def make_fav(self):
 		self.ready = False
 		self.count = 0
 		menutexts = []
@@ -356,8 +368,8 @@ class openATVFav(ATVhelper):
 							url = favline[1].strip()
 							self.favlist.append((favname, url))
 							menutexts.append(favname)
-			except OSError as errMsg:
-				self.session.open(MessageBox, f"Favoriten konnten nicht gelesen werden:\n'{errMsg}'", type=MessageBox.TYPE_INFO, timeout=2, close_on_any_key=True)
+			except OSError as err_msg:
+				self.session.open(MessageBox, f"Favoriten konnten nicht gelesen werden:\n'{err_msg}'", type=MessageBox.TYPE_INFO, timeout=2, close_on_any_key=True)
 			if not self.count:
 				title = "{keine Einträge vorhanden}"
 				self.favlist.append((title, "", ""))
@@ -365,26 +377,26 @@ class openATVFav(ATVhelper):
 			self["favMenu"].updateList(menutexts)
 		self.ready = True
 
-	def keyOk(self):
+	def key_ok(self):
 		curridx = self["favMenu"].getCurrentIndex()
 		if self.favlist:
 			favlink = self.favlist[curridx][1]
 			if favlink:
-					self.session.openWithCallback(self.keyOkCB, openATVMain, threadLinks=self.threadLinks, favlink=favlink, favMenu=True)
+					self.session.openWithCallback(self.key_ok_cb, ATVReaderMain, thread_links=self.thread_links, favlink=favlink, fav_menu=True)
 
-	def keyOkCB(self, home=False):
+	def key_ok_cb(self, home=False):
 		if home:
 			self.close(True)
 
-	def keyRed(self):
+	def key_red(self):
 		if exists(atvglobals.FAVORITEN):
 			curridx = self["favMenu"].getCurrentIndex()
 			favname = self.favlist[curridx][0]
 			favlink = self.favlist[curridx][1]
 			if favname and favlink:
-				self.session.openWithCallback(boundFunction(self.keyRedCB, favname, favlink), MessageBox, f"'{favname}'\n\naus den Favoriten entfernen?\n", MessageBox.TYPE_YESNO, timeout=30, default=False)
+				self.session.openWithCallback(boundFunction(self.key_red_cb, favname, favlink), MessageBox, f"'{favname}'\n\naus den Favoriten entfernen?\n", MessageBox.TYPE_YESNO, timeout=30, default=False)
 
-	def keyRedCB(self, favname, favlink, answer):
+	def key_red_cb(self, favname, favlink, answer):
 		if answer is True:
 			data = ""
 			try:
@@ -392,38 +404,38 @@ class openATVFav(ATVhelper):
 					for line in f.read().split("\n"):
 						if favlink not in line and line != "\n" and line != "":
 							data += f"{line}{linesep}"
-			except OSError as errMsg:
-				self.session.open(MessageBox, f"Favoriten konnten nicht gelesen werden:\n'{errMsg}'", type=MessageBox.TYPE_INFO, timeout=2, close_on_any_key=True)
+			except OSError as err_msg:
+				self.session.open(MessageBox, f"Favoriten konnten nicht gelesen werden:\n'{err_msg}'", type=MessageBox.TYPE_INFO, timeout=2, close_on_any_key=True)
 			try:
 				with open(f"{atvglobals.FAVORITEN}.new", "w") as f:
 					f.write(data)
 				rename(f"{atvglobals.FAVORITEN}.new", atvglobals.FAVORITEN)
-			except OSError as errMsg:
-				self.session.open(MessageBox, f"Favoriten konnten nicht gelesen werden:\n'{errMsg}'", type=MessageBox.TYPE_INFO, timeout=2, close_on_any_key=True)
+			except OSError as err_msg:
+				self.session.open(MessageBox, f"Favoriten konnten nicht gelesen werden:\n'{err_msg}'", type=MessageBox.TYPE_INFO, timeout=2, close_on_any_key=True)
 			self.favlist = []
-			self.makeFav()
+			self.make_fav()
 
-	def keyBlue(self):
+	def key_blue(self):
 		if self.ready:  # wait on thread was finished
 			self.close(True)
 
-	def keyPageDown(self):
+	def key_page_down(self):
 		self["favMenu"].down()
 
-	def keyPageUp(self):
+	def key_page_up(self):
 		self["favMenu"].up()
 
-	def keyExit(self):
+	def key_exit(self):
 		if self.ready:  # wait on thread was finished
 			self.close()
 
 
-class openATVPost(ATVhelper):
+class ATVReaderPost(ATVHelper):
 	skin = """
-	<screen name="openATVPost" position="center,center" size="1233,680" backgroundColor="#1A0F0F0F" resolution="1280,720" title=" ">
-		<ePixmap position="10,10" size="300,50" pixmap="/usr/lib/enigma2/python/Plugins/Extensions/OpenATVreader/icons/openATV_HD.png" alphatest="blend" zPosition="1" />
+	<screen name="ATVReaderPost" position="center,center" size="1233,680" backgroundColor="#1A0F0F0F" resolution="1280,720" title=" ">
+		<ePixmap position="10,10" size="300,50" pixmap="{iconspath}/openATV.png" alphatest="blend" scaleFlags="1" zPosition="1" />
 		<widget source="version" render="Label" position="290,36" size="43,21" font="Regular;16" halign="left" valign="center" foregroundColor="grey" backgroundColor="#1A0F0F0F" transparent="1" zPosition="1" />
-		<widget source="headline" render="Label" position="330,28" size="630,30" font="Regular;24" halign="left" valign="center" wrap="ellipsis" backgroundColor="#1A0F0F0F" transparent="1" zPosition="1" />
+		<widget source="headline" render="Label" position="330,28" size="630,30" font="Regular;24" halign="left" valign="center" wrap="1" backgroundColor="#1A0F0F0F" transparent="1" zPosition="1" />
 		<widget name="waiting" position="340,29" size="750,30" font="Regular;20" halign="left" valign="bottom" backgroundColor="#1A0F0F0F" transparent="1" zPosition="1" />
 		<widget source="global.CurrentTime" render="Label" position="1080,6" size="130,40" font="Regular;30" noWrap="1" halign="right" valign="top" foregroundColor="#00FFFFFF" backgroundColor="#1A0F0F0F" transparent="1">
 			<convert type="ClockToText">Default</convert>
@@ -435,20 +447,20 @@ class openATVPost(ATVhelper):
 			<convert type="ClockToText">Format:%e. %B</convert>
 		</widget>
 		<widget source="postid" render="Label" position="1080,36" size="130,26" font="Regular;16" halign="right" valign="center" foregroundColor="grey" transparent="1" zPosition="1" />
-		<ePixmap position="13,66" size="1200,1" pixmap="/usr/lib/enigma2/python/Plugins/Extensions/OpenATVreader/icons/line_HD.png" zPosition="1" />
-		<widget name="avatar" position="21,72" size="69,69" alphatest="blend" transparent="1" zPosition="1" />
-		<widget name="online" position="24,144" size="64,16" alphatest="blend" transparent="1" zPosition="1" />
+		<eLabel position="13,66" size="1200,1" backgroundColor="#00C5C5C5" zPosition="1" />
+		<widget name="avatar" position="21,72" size="69,69" alphatest="blend" scaleFlags="1" transparent="1" zPosition="1" />
+		<widget name="online" position="24,144" size="64,16" alphatest="blend" scaleFlags="1" transparent="1" zPosition="1" />
 		<widget source="username" render="Label" position="113,76" size="266,30" font="Regular;24" halign="center" valign="center" transparent="1" zPosition="1" foregroundColor="#0092cbdf" />
 		<widget source="usertitle" render="Label" position="113,133" size="266,28" font="Regular;21" halign="center" valign="center" foregroundColor="grey" transparent="1" zPosition="1" />
-		<widget name="userrank" position="173,106" size="150,26" alphatest="blend" transparent="1" zPosition="1" />
+		<widget name="userrank" position="173,106" size="150,26" alphatest="blend" scaleFlags="1" transparent="1" zPosition="1" />
 		<widget source="postcnt" render="Label" position="426,80" size="200,28" font="Regular;21" halign="left" valign="center" foregroundColor="#0092cbdf" transparent="1" zPosition="1" />
 		<widget source="thxgiven" render="Label" position="426,106" size="266,28" font="Regular;21" halign="left" valign="center" foregroundColor="#00b2b300" transparent="1" zPosition="1" />
 		<widget source="thxreceived" render="Label" position="426,133" size="266,28" font="Regular;21" halign="left" valign="center" foregroundColor="#005fb300" transparent="1" zPosition="1" />
 		<widget source="residence" render="Label" position="866,80" size="333,28" font="Regular;21" halign="right" valign="center" foregroundColor="#0092cbdf" transparent="1" zPosition="1" />
 		<widget source="registered" render="Label" position="866,106" size="333,28" font="Regular;21" halign="right" valign="center" foregroundColor="#00b2b300" transparent="1" zPosition="1" />
 		<widget source="datum" render="Label" position="866,133" size="333,28" font="Regular;21" halign="right" valign="center" foregroundColor="#005fb300" transparent="1" zPosition="1" />
-		<ePixmap position="13,166" size="1200,1" pixmap="/usr/lib/enigma2/python/Plugins/Extensions/OpenATVreader/icons/line_HD.png" zPosition="1" />
-		<widget name="textarea" position="26,186" size="1160,433" font="Regular;24" halign="left" foregroundColor="white" alphatest="blend" transparent="1" zPosition="0" />
+		<eLabel position="13,166" size="1200,1" backgroundColor="#00C5C5C5" zPosition="1" />
+		<widget name="textarea" position="26,186" size="1160,433" font="Regular;24" halign="left" foregroundColor="white" alphatest="blend" scaleFlags="1" transparent="1" zPosition="0" />
 		<widget name="scrollbar" position="1196,186" size="2,433" backgroundColor="#00505050" zPosition="1" />
 		<widget name="scrollthumb" position="1194,186" size="6,40" backgroundColor="#00b3b3b3" zPosition="2" />
 		<widget name="picframe" position="26,186" size="10,10" backgroundColor="#00ffcc00" zPosition="0" />
@@ -458,13 +470,13 @@ class openATVPost(ATVhelper):
 		<widget name="codebg3" position="26,186" size="10,10" backgroundColor="#00283038" zPosition="0" />
 """
 	# pool of widgets for the visible text blocks and images, positioned at runtime
-	skin += "".join(f'<widget name="text{no}" position="26,186" size="1160,30" font="Regular;24" halign="left" foregroundColor="white" alphatest="blend" transparent="1" zPosition="1" />\n' for no in range(12))
-	skin += "".join(f'<widget name="pic{no}" position="26,186" size="10,10" alphatest="blend" transparent="1" zPosition="1" />\n' for no in range(6))
+	skin += "".join(f'<widget name="text{no}" position="26,186" size="1160,30" font="Regular;24" halign="left" foregroundColor="white" alphatest="blend" scaleFlags="1" transparent="1" zPosition="1" />\n' for no in range(12))
+	skin += "".join(f'<widget name="pic{no}" position="26,186" size="10,10" alphatest="blend" scaleFlags="1" transparent="1" zPosition="1" />\n' for no in range(6))
 	skin += "".join(f'<widget name="vidlabel{no}" position="26,186" size="170,34" font="Regular;20" halign="center" valign="center" foregroundColor="white" backgroundColor="#00000000" zPosition="2" />\n' for no in range(6))
-	skin += """		<ePixmap pixmap="/usr/lib/enigma2/python/Plugins/Extensions/OpenATVreader/icons/key_red_HD.png" position="14,636" size="26,38" alphatest="blend" />
-		<widget name="button_green" pixmap="/usr/lib/enigma2/python/Plugins/Extensions/OpenATVreader/icons/key_green_HD.png" position="224,636" size="26,38" alphatest="blend" />
-		<ePixmap pixmap="/usr/lib/enigma2/python/Plugins/Extensions/OpenATVreader/icons/key_yellow_HD.png" position="434,636" size="26,38" alphatest="blend" />
-		<ePixmap pixmap="/usr/lib/enigma2/python/Plugins/Extensions/OpenATVreader/icons/key_blue_HD.png" position="644,636" size="26,38" alphatest="blend" />
+	skin += """		<eLabel name="button_red" position="14,636" size="10,38" backgroundColor="#00821c17,#00fe0000,vertical" zPosition="1" />
+		<eLabel name="button_green" position="224,636" size="10,38" backgroundColor="#00006600,#0024a424,vertical" zPosition="1" />
+		<eLabel name="button_yellow" position="434,636" size="10,38" backgroundColor="#007a6213,#00e6c619,vertical" zPosition="1" />
+		<eLabel name="button_blue" position="644,636" size="10,38" backgroundColor="#101093,#4040ff,vertical" zPosition="1" />
 		<widget source="key_red" render="Label" position="36,636" size="180,38" zPosition="1" valign="center" font="Regular;18" halign="left" foregroundColor="#00b3b3b3" backgroundColor="#1A0F0F0F" transparent="1" />
 		<widget source="key_green" render="Label" position="246,636" size="180,38" zPosition="1" valign="center" font="Regular;18" halign="left" foregroundColor="#00b3b3b3" backgroundColor="#1A0F0F0F" transparent="1" />
 		<widget source="key_yellow" render="Label" position="456,636" size="180,38" zPosition="1" valign="center" font="Regular;18" halign="left" foregroundColor="#00b3b3b3" backgroundColor="#1A0F0F0F" transparent="1" />
@@ -485,27 +497,26 @@ class openATVPost(ATVhelper):
 	CODEWIDGETS = 4  # backgrounds of the visible code blocks
 	CODEINDENT = "\u00a0" * 3
 
-	def __init__(self, session, threadTitle, postId, favMenu, threadLinks):
-		if atvglobals.RESOLUTION == "fHD":
-			self.skin = self.skin.replace("_HD.png", "_fHD.png")
-		mandatoryWidgets = ["textarea", "picframe", "scrollthumb", f"text{self.TEXTWIDGETS - 1}", f"pic{self.PICWIDGETS - 1}", f"vidlabel{self.PICWIDGETS - 1}", f"codebg{self.CODEWIDGETS - 1}"]
-		Screen.__init__(self, session, mandatoryWidgets=mandatoryWidgets)  # an incomplete skin screen (e.g. of an older plugin version) is ignored, the embedded skin is used
-		self.postId = postId
-		self.threadTitle = threadTitle
-		self.favMenu = favMenu
-		self.threadLinks = threadLinks
+	def __init__(self, session, thread_title, post_id, fav_menu, thread_links):
+		self.skin = self.skin.replace(atvglobals.PLACE_HOLDER, atvglobals.ICONS_PATH)
+		mandatory_widgets = ["textarea", "picframe", "scrollthumb", f"text{self.TEXTWIDGETS - 1}", f"pic{self.PICWIDGETS - 1}", f"vidlabel{self.PICWIDGETS - 1}", f"codebg{self.CODEWIDGETS - 1}"]
+		Screen.__init__(self, session, mandatoryWidgets=mandatory_widgets)  # an incomplete skin screen (e.g. of an older plugin version) is ignored, the embedded skin is used
+		self.post_id = post_id
+		self.thread_title = thread_title
+		self.fav_menu = fav_menu
+		self.thread_links = thread_links
 		self.ready = False
-		self.avatarDLlist = []  # is required, don't remove
-		self.postNo = ""
-		self.userName = ""
+		self.avatar_dl_list = []  # is required, don't remove
+		self.post_no = ""
+		self.user_name = ""
 		self.links, self.images, self.videos, self.files = [], [], [], []
-		self.textFiles = set()  # indexes of the attachments which are text files
+		self.text_files = set()  # indexes of the attachments which are text files
 		self.content = ""
-		self.imageFiles, self.videoThumbs, self.pixmapCache = {}, {}, {}  # {index: filePath} of images & video thumbnails, decoded pixmaps {(mediaType, index, width, height): pixmap}
-		self.rows, self.topRow, self.lineHeight = [], 0, 0  # layout rows: ("text", line, height) or ("pic", (imageIndex, width, height), height)
+		self.image_files, self.video_thumbs, self.pixmap_cache = {}, {}, {}  # {index: filePath} of images & video thumbnails, decoded pixmaps {(mediaType, index, width, height): pixmap}
+		self.rows, self.top_row, self.line_height = [], 0, 0  # layout rows: ("text", line, height) or ("pic", (imageIndex, width, height), height)
 		self.targets, self.selected = [], None  # images, videos, files & links which can be opened with OK: (rowNo, "image"|"video"|"file"|"link", index, occurrence in row)
 		self.closed = False
-		self["waiting"] = BlinkingLabel("bitte warten...")
+		self["waiting"] = BlinkingLabel(atvglobals.PLEASE_WAIT)
 		self["waiting"].startBlinking()
 		self["waiting"].show()
 		self["version"] = StaticText(atvglobals.VERSION)
@@ -516,184 +527,189 @@ class openATVPost(ATVhelper):
 		self["button_green"].hide()
 		self["textarea"] = Label()  # invisible: defines the text area and is used to measure the height of text blocks
 		self["textarea"].hide()
-		for widgetNo in range(self.TEXTWIDGETS):
-			self[f"text{widgetNo}"] = Label()
-		for widgetNo in range(self.PICWIDGETS):
-			self[f"pic{widgetNo}"] = Pixmap()
-			self[f"pic{widgetNo}"].hide()
-			self[f"vidlabel{widgetNo}"] = Label()
-			self[f"vidlabel{widgetNo}"].hide()
-		for widget in ["scrollbar", "scrollthumb", "picframe"] + [f"codebg{widgetNo}" for widgetNo in range(self.CODEWIDGETS)]:
+		for widget_no in range(self.TEXTWIDGETS):
+			self[f"text{widget_no}"] = Label()
+		for widget_no in range(self.PICWIDGETS):
+			self[f"pic{widget_no}"] = Pixmap()
+			self[f"pic{widget_no}"].hide()
+			self[f"vidlabel{widget_no}"] = Label()
+			self[f"vidlabel{widget_no}"].hide()
+		for widget in ["scrollbar", "scrollthumb", "picframe"] + [f"codebg{widget_no}" for widget_no in range(self.CODEWIDGETS)]:
 			self[widget] = Label()
 			self[widget].hide()
 		self["key_red"] = StaticText("Favorit hinzufügen")
 		self["key_yellow"] = StaticText("Favoriten aufrufen")
 		self["key_blue"] = StaticText("Startseite")
-		self["NumberActions"] = ActionMap(["NumberActions", "OkCancelActions", "DirectionActions", "ChannelSelectBaseActions", "ColorActions"], {
-			"ok": self.keyOk,
-			"cancel": self.keyExit,
-			"down": self.keyDown,
-			"up": self.keyUp,
-			"right": self.keyPageDown,
-			"left": self.keyPageUp,
-			"nextBouquet": self.keyPageDown,
-			"prevBouquet": self.keyPageUp,
-			"red": self.keyRed,
-			"green": self.keyGreen,
-			"yellow": self.keyYellow,
-			"blue": self.keyBlue
+		self["NumberActions"] = ActionMap([
+			"NumberActions",
+			"OkCancelActions",
+			"DirectionActions",
+			"ChannelSelectBaseActions",
+			"ColorActions"], {
+				"ok": self.key_ok,
+				"cancel": self.key_exit,
+				"down": self.key_down,
+				"up": self.key_up,
+				"right": self.key_page_down,
+				"left": self.key_page_up,
+				"nextBouquet": self.key_page_down,
+				"prevBouquet": self.key_page_up,
+				"red": self.key_red,
+				"green": self.key_green,
+				"yellow": self.key_yellow,
+				"blue": self.key_blue
 		}, -1)
-		self.onLayoutFinish.append(self.onLayoutFinished)
-		self.onClose.append(self.setClosed)
+		self.onLayoutFinish.append(self.on_layout_finished)
+		self.onClose.append(self.set_closed)
 
-	def onLayoutFinished(self):
-		callInThread(self.makePost)
+	def on_layout_finished(self):
+		callInThread(self.make_post)
 
-	def setClosed(self):
+	def set_closed(self):
 		self.closed = True  # running download threads must not touch the widgets anymore
 		if hasattr(self, "thumbConsole"):
-			self.thumbConsole.killAll()
+			self.thumb_console.killAll()
 
-	def makePost(self):
-		errMsg, postDict = fparser.parsePost(self.postId)
-		callFromThread(self.showPost, errMsg, postDict)  # the page layout has to be done in the main thread
+	def make_post(self):
+		err_msg, post_dict = fparser.parsePost(self.post_id)
+		callFromThread(self.show_post, err_msg, post_dict)  # the page layout has to be done in the main thread
 
-	def showPost(self, errMsg, postDict):
+	def show_post(self, err_msg, post_dict):
 		if self.closed:
 			return
 		self.ready = False
-		if errMsg:
+		if err_msg:
 			self["waiting"].stopBlinking()
 			self.ready = True  # otherwise the screen could not be closed anymore
-			self.session.open(MessageBox, f"FEHLER: {errMsg}", type=MessageBox.TYPE_ERROR, timeout=5, close_on_any_key=True)
+			self.session.open(MessageBox, f"FEHLER: {err_msg}", type=MessageBox.TYPE_ERROR, timeout=5, close_on_any_key=True)
 			return
-		if postDict:
-			self.postNo = postDict.get("postNumber", "")
-			self.userName = postDict.get("userName", "")
-			self.threadTitle = postDict.get("threadTitle", "") or self.threadTitle  # linked posts could be part of another thread
-			self.links, self.images, self.videos = postDict.get("links", []), postDict.get("images", []), postDict.get("videos", [])
-			self.files = postDict.get("files", [])
+		if post_dict:
+			self.post_no = post_dict.get("postNumber", "")
+			self.user_name = post_dict.get("userName", "")
+			self.thread_title = post_dict.get("threadTitle", "") or self.thread_title  # linked posts could be part of another thread
+			self.links, self.images, self.videos = post_dict.get("links", []), post_dict.get("images", []), post_dict.get("videos", [])
+			self.files = post_dict.get("files", [])
 			if self.images or self.videos:
 				self["key_green"].setText("Medien anzeigen")
 				self["button_green"].show()
-			_, filePath = self.handleAvatar(self["avatar"], postDict.get("avatarUrl", ""), self.handleAvatarShow)
-			self.showPic(self["avatar"], f"{filePath if filePath and exists(filePath) else join(atvglobals.AVATARPATH, "unknown.png")}")
-			userRank = postDict.get("userRank", "")
-			self.handleIcon(self["userrank"], userRank, self.handleIconShow)
-			online = postDict.get("online", "")
-			self.showPic(self["online"], join(atvglobals.PLUGINPATH, f"{'icons/online' if online else 'icons/offline'}_{atvglobals.RESOLUTION}.png"), scale=False)
+			_, file_path = self.handle_avatar(self["avatar"], post_dict.get("avatarUrl", ""), self.handle_avatar_show)
+			self.show_pic(self["avatar"], f"{file_path if file_path and exists(file_path) else join(atvglobals.AVATAR_PATH, "unknown.png")}")
+			user_rank = post_dict.get("userRank", "")
+			self.handle_icon(self["userrank"], user_rank, self.handle_icon_show)
+			online = post_dict.get("online", "")
+			self.show_pic(self["online"], self.get_iconpath("online" if online else "offline"))
 			self["waiting"].stopBlinking()
-			self["headline"].setText(f"THEMA: {self.threadTitle}")
-			self["postid"].setText(f"ID: {self.postId}")
-			self["username"].setText(self.userName)
-			self["usertitle"].setText(postDict.get("userTitle", ""))
-			self["postcnt"].setText(postDict.get("postsCounter", "0"))
-			self["thxgiven"].setText(postDict.get("thxGiven", "{keine}"))
-			self["thxreceived"].setText(postDict.get("thxReceived", "{keine})"))
-			self["residence"].setText(f"{postDict.get('residence', '{kein Wohnort benannt}')}")
-			self["registered"].setText(f"Registriert seit {postDict.get('registered', '{unbekannt}').replace('Registriert: ', '')}")
-			self["datum"].setText(f"Beitrag von {postDict.get('postTime', '')} Uhr")
-			self.content = f"{self.postNo}: {postDict.get('fullContent', '{ohne Inhalt}')}"
-			self.buildRows()
-			self.showRows(0)
+			self["headline"].setText(f"THEMA: {self.thread_title}")
+			self["postid"].setText(f"ID: {self.post_id}")
+			self["username"].setText(self.user_name)
+			self["usertitle"].setText(post_dict.get("userTitle", ""))
+			self["postcnt"].setText(post_dict.get("postsCounter", "0"))
+			self["thxgiven"].setText(post_dict.get("thxGiven", "{keine}"))
+			self["thxreceived"].setText(post_dict.get("thxReceived", "{keine})"))
+			self["residence"].setText(f"{post_dict.get("residence", "{kein Wohnort benannt}")}")
+			self["registered"].setText(f"Registriert seit {post_dict.get("registered", "{unbekannt}").replace("Registriert: ", "")}")
+			self["datum"].setText(f"Beitrag von {post_dict.get("postTime", "")} Uhr")
+			self.content = f"{self.post_no}: {post_dict.get("fullContent", "{ohne Inhalt}")}"
+			self.build_rows()
+			self.show_rows(0)
 			if self.images or self.files:
-				callInThread(self.loadImages)
+				callInThread(self.load_images)
 			if self.videos:
-				self.loadVideoThumbs()
+				self.load_video_thumbs()
 		self.ready = True
 
-	def loadImages(self):
+	def load_images(self):
 		for index, url in enumerate(self.images):
 			if self.closed:
 				return
-			filePath = self.findPostImage(url)
-			if not filePath:
-				errMsg, filePath = self.downloadPostImage(url)
-				if errMsg:
-					print(f"[{atvglobals.MODULE_NAME}] ERROR in module 'loadImages': {url}: {errMsg}!")
-			if filePath:
-				callFromThread(self.mediaLoaded, "image", index, filePath)
-		self.checkFiles()
+			file_path = self.find_post_image(url)
+			if not file_path:
+				err_msg, file_path = self.download_post_image(url)
+				if err_msg:
+					print(f"[{atvglobals.MODULE_NAME}] ERROR in module 'loadImages': {url}: {err_msg}!")
+			if file_path:
+				callFromThread(self.media_loaded, "image", index, file_path)
+		self.check_files()
 
-	def checkFiles(self):  # which attachments are text files? (runs in the download thread)
+	def check_files(self):  # which attachments are text files? (runs in the download thread)
 		for index, entry in enumerate(self.files):
 			if self.closed:
 				return
-			errMsg, data, _ = fparser.getPartialData(entry["url"], 4096)
-			if errMsg:
-				print(f"[{atvglobals.MODULE_NAME}] ERROR in module 'checkFiles': {entry['url']}: {errMsg}!")
-			elif self.isText(data):
-				callFromThread(self.fileChecked, index)
+			err_msg, data, _ = fparser.getPartialData(entry["url"], 4096)
+			if err_msg:
+				print(f"[{atvglobals.MODULE_NAME}] ERROR in module 'checkFiles': {entry["url"]}: {err_msg}!")
+			elif self.is_text(data):
+				callFromThread(self.file_checked, index)
 
-	def isText(self, data):  # no NUL bytes and nearly only printable characters
+	def is_text(self, data):  # no NUL bytes and nearly only printable characters
 		if not data or b"\x00" in data:
 			return False
 		text = data.decode("utf-8", errors="replace")
 		printable = sum(1 for char in text if char.isprintable() or char in "\n\r\t")
 		return printable >= len(text) * 0.95
 
-	def fileChecked(self, index):
+	def file_checked(self, index):
 		if not self.closed:
-			self.textFiles.add(index)
+			self.text_files.add(index)
 			self.relayout()
 
-	def loadVideoThumbs(self, index=0):  # one ffmpeg after the other, runs asynchronously in the main loop
+	def load_video_thumbs(self, index=0):  # one ffmpeg after the other, runs asynchronously in the main loop
 		while index < len(self.videos) and not self.closed:
-			filePath = self.findVideoThumb(self.videos[index])
-			if not filePath:
-				self.createVideoThumb(self.videos[index], boundFunction(self.videoThumbCreated, index))
+			file_path = self.find_video_thumb(self.videos[index])
+			if not file_path:
+				self.create_video_thumb(self.videos[index], boundFunction(self.video_thumb_created, index))
 				return
-			self.mediaLoaded("video", index, filePath)
+			self.media_loaded("video", index, file_path)
 			index += 1
 
-	def videoThumbCreated(self, index, errMsg, filePath):
+	def video_thumb_created(self, index, err_msg, file_path):
 		if self.closed:
 			return
-		if errMsg:
-			print(f"[{atvglobals.MODULE_NAME}] ERROR in module 'loadVideoThumbs': {self.videos[index]}: {errMsg}!")
-		if filePath:
-			self.mediaLoaded("video", index, filePath)
-		self.loadVideoThumbs(index + 1)
+		if err_msg:
+			print(f"[{atvglobals.MODULE_NAME}] ERROR in module 'loadVideoThumbs': {self.videos[index]}: {err_msg}!")
+		if file_path:
+			self.media_loaded("video", index, file_path)
+		self.load_video_thumbs(index + 1)
 
-	def mediaLoaded(self, mediaType, index, filePath):
+	def media_loaded(self, media_type, index, file_path):
 		if self.closed:
 			return
-		(self.imageFiles if mediaType == "image" else self.videoThumbs)[index] = filePath
+		(self.image_files if media_type == "image" else self.video_thumbs)[index] = file_path
 		self.relayout()
 
 	def relayout(self):  # rebuild the layout after new content was loaded, keeping position and selection
-		topRowData = self.rows[self.topRow][1] if self.rows else None  # keep the position: look for the current top line again
-		topRow = self.topRow
-		selectedTarget = self.targets[self.selected][1:3] if self.selected is not None else None
-		self.buildRows()
-		self.selected = next((index for index, target in enumerate(self.targets) if target[1:3] == selectedTarget), None)
-		if topRow:
-			topRow = next((index for index, row in enumerate(self.rows) if row[1] == topRowData and index >= topRow - 5), topRow)
-		self.showRows(topRow)
+		top_row_data = self.rows[self.top_row][1] if self.rows else None  # keep the position: look for the current top line again
+		top_row = self.top_row
+		selected_target = self.targets[self.selected][1:3] if self.selected is not None else None
+		self.build_rows()
+		self.selected = next((index for index, target in enumerate(self.targets) if target[1:3] == selected_target), None)
+		if top_row:
+			top_row = next((index for index, row in enumerate(self.rows) if row[1] == top_row_data and index >= top_row - 5), top_row)
+		self.show_rows(top_row)
 
-	def measureText(self, text):
+	def measure_text(self, text):
 		self["textarea"].setText(text)
 		return self["textarea"].instance.calculateSize().height()
 
-	def isSingleLine(self, text):
-		return self.measureText(text) < self.lineHeight * 1.5
+	def is_single_line(self, text):
+		return self.measure_text(text) < self.line_height * 1.5
 
-	def wrapParagraph(self, paragraph):  # split a paragraph into the lines the label would show
-		if self.isSingleLine(paragraph):
+	def wrap_paragraph(self, paragraph):  # split a paragraph into the lines the label would show
+		if self.is_single_line(paragraph):
 			return [paragraph]
 		lines, line = [], ""
 		for word in paragraph.split(" "):
 			candidate = f"{line} {word}" if line else word
-			if self.isSingleLine(candidate):
+			if self.is_single_line(candidate):
 				line = candidate
 				continue
 			if line:
 				lines.append(line)
-			while not self.isSingleLine(word):  # a single word wider than the text area (e.g. long URLs)
+			while not self.is_single_line(word):  # a single word wider than the text area (e.g. long URLs)
 				low, high = 1, len(word)
 				while low < high:  # find the longest fitting prefix
 					middle = (low + high + 1) // 2
-					if self.isSingleLine(word[:middle]):
+					if self.is_single_line(word[:middle]):
 						low = middle
 					else:
 						high = middle - 1
@@ -702,14 +718,14 @@ class openATVPost(ATVhelper):
 			line = word
 		return lines + [line]
 
-	def wrapCode(self, line):  # split a code line into the lines the label would show, keeping all spaces
-		line = f"{self.CODEINDENT}{line.replace(chr(9), '    ')}"
+	def wrap_code(self, line):  # split a code line into the lines the label would show, keeping all spaces
+		line = f"{self.CODEINDENT}{line.replace(chr(9), "    ")}"
 		lines = []
-		while not self.isSingleLine(line):
+		while not self.is_single_line(line):
 			low, high = 1, len(line)
 			while low < high:  # find the longest fitting prefix
 				middle = (low + high + 1) // 2
-				if self.isSingleLine(line[:middle]):
+				if self.is_single_line(line[:middle]):
 					low = middle
 				else:
 					high = middle - 1
@@ -717,391 +733,389 @@ class openATVPost(ATVhelper):
 			line = f"{self.CODEINDENT}{line[low:]}"
 		return lines + [line]
 
-	def buildRows(self):  # convert the content into rows of text lines, code lines and images for scrolling
-		areaSize = self["textarea"].instance.size()
-		areaWidth, areaHeight = areaSize.width(), areaSize.height()
-		self.lineHeight = self.measureText("X\nX") - self.measureText("X")  # distance between two lines of the label
+	def build_rows(self):  # convert the content into rows of text lines, code lines and images for scrolling
+		area_size = self["textarea"].instance.size()
+		area_width, area_height = area_size.width(), area_size.height()
+		self.line_height = self.measure_text("X\nX") - self.measure_text("X")  # distance between two lines of the label
 		self.rows = []
 		text = ""
 
-		def addText(text):
+		def add_text(text):
 			text = sub(r"\\(?=[ntrcC])", lambda match: "\\\u200b", text)  # a zero width space keeps eLabel from interpreting e.g. '\\n' of the text
 			text = sub(r"\[(Link|Bild|Video|Datei) (\d+)\]", "[\\1\u00a0\\2]", text)
 			for paragraph in text.strip("\n").split("\n"):
 				if paragraph.startswith(fpglobals.CODEHEAD):
-					self.rows.append(("codehead", paragraph[1:], self.lineHeight))
+					self.rows.append(("codehead", paragraph[1:], self.line_height))
 				elif paragraph.startswith(fpglobals.CODELINE):
-					for line in self.wrapCode(paragraph[1:]):
-						self.rows.append(("code", line, self.lineHeight))
+					for line in self.wrap_code(paragraph[1:]):
+						self.rows.append(("code", line, self.line_height))
 				else:
-					for line in self.wrapParagraph(paragraph):
-						self.rows.append(("text", line, self.lineHeight))
+					for line in self.wrap_paragraph(paragraph):
+						self.rows.append(("text", line, self.line_height))
 
-		content = sub(r" ?\[Datei (\d+)\]", lambda match: match.group(0) if int(match.group(1)) - 1 in self.textFiles else "", self.content)  # only text files can be shown
+		content = sub(r" ?\[Datei (\d+)\]", lambda match: match.group(0) if int(match.group(1)) - 1 in self.text_files else "", self.content)  # only text files can be shown
 		parts = split(r"\[(Bild|Video) (\d+)\]", content)  # [text, kind, number, text, kind, number, ...]
 		text = parts[0]
-		for partNo in range(1, len(parts), 3):  # loaded images & video thumbnails become their own row, otherwise the marker remains in the text
-			kind, number = parts[partNo], parts[partNo + 1]
-			mediaType, index = "image" if kind == "Bild" else "video", int(number) - 1
-			width, height = self.getImageSize((self.imageFiles if mediaType == "image" else self.videoThumbs).get(index, ""))
+		for part_no in range(1, len(parts), 3):  # loaded images & video thumbnails become their own row, otherwise the marker remains in the text
+			kind, number = parts[part_no], parts[part_no + 1]
+			media_type, index = "image" if kind == "Bild" else "video", int(number) - 1
+			width, height = self.get_image_size((self.image_files if media_type == "image" else self.video_thumbs).get(index, ""))
 			if width and height:
-				addText(text)
+				add_text(text)
 				text = ""
-				scale = min(1.0, areaWidth / width, (areaHeight * self.MAXIMAGEHEIGHT - self.BLOCKGAP) / height)
+				scale = min(1.0, area_width / width, (area_height * self.MAXIMAGEHEIGHT - self.BLOCKGAP) / height)
 				width, height = max(1, int(width * scale)), max(1, int(height * scale))
-				self.rows.append(("pic", (mediaType, index, width, height), height + self.BLOCKGAP))
+				self.rows.append(("pic", (media_type, index, width, height), height + self.BLOCKGAP))
 			else:
 				text += f"[{kind} {number}]"
-			text += parts[partNo + 2]
-		addText(text)
+			text += parts[part_no + 2]
+		add_text(text)
 		self.targets = []
-		for rowNo, (rowType, data, height) in enumerate(self.rows):
-			if rowType == "pic":
-				self.targets.append((rowNo, data[0], data[1], 0))
-			elif rowType == "text":
+		for row_no, (row_type, data, height) in enumerate(self.rows):
+			if row_type == "pic":
+				self.targets.append((row_no, data[0], data[1], 0))
+			elif row_type == "text":
 				for occurrence, match in enumerate(self.MARKER.finditer(data)):
-					targetType = {"Bild": "image", "Video": "video", "Datei": "file"}.get(match.group(1), "link")
-					self.targets.append((rowNo, targetType, int(match.group(2)) - 1, occurrence))
+					target_type = {"Bild": "image", "Video": "video", "Datei": "file"}.get(match.group(1), "link")
+					self.targets.append((row_no, target_type, int(match.group(2)) - 1, occurrence))
 
-	def visibleTargets(self):
-		lastRow = self.topRow + self.visibleRows(self.topRow)
-		return [index for index, target in enumerate(self.targets) if self.topRow <= target[0] < lastRow]
+	def visible_targets(self):
+		last_row = self.top_row + self.visible_rows(self.top_row)
+		return [index for index, target in enumerate(self.targets) if self.top_row <= target[0] < last_row]
 
-	def colorizeLine(self, rowNo, text):  # links/images in the text get colored, the selected one highlighted
+	def colorize_line(self, row_no, text):  # links/images in the text get colored, the selected one highlighted
 		selected = self.targets[self.selected] if self.selected is not None else None
 		occurrence = -1
 
 		def color(match):
 			nonlocal occurrence
 			occurrence += 1
-			isSelected = selected and selected[0] == rowNo and selected[3] == occurrence
-			return f"{self.COLORSELECTED if isSelected else self.COLORLINK}{match.group(0)}{self.COLORRESET}"
+			is_selected = selected and selected[0] == row_no and selected[3] == occurrence
+			return f"{self.COLORSELECTED if is_selected else self.COLORLINK}{match.group(0)}{self.COLORRESET}"
 
 		return self.MARKER.sub(color, text)
 
-	def formatRow(self, rowNo, rowType, text):
-		if rowType == "code":
+	def format_row(self, row_no, row_type, text):
+		if row_type == "code":
 			return f"{self.COLORCODE}{text}{self.COLORRESET}"
-		if rowType == "codehead":
+		if row_type == "codehead":
 			return f"{self.COLORCODEHEAD}{text}{self.COLORRESET}"
-		return self.colorizeLine(rowNo, text)
+		return self.colorize_line(row_no, text)
 
-	def visibleRows(self, topRow):  # number of rows which fit completely into the text area, starting at 'topRow'
-		areaHeight = self["textarea"].instance.size().height()
+	def visible_rows(self, top_row):  # number of rows which fit completely into the text area, starting at 'topRow'
+		area_height = self["textarea"].instance.size().height()
 		used, count = 0, 0
-		for row in self.rows[topRow:]:
-			if used + row[2] > areaHeight:
+		for row in self.rows[top_row:]:
+			if used + row[2] > area_height:
 				break
 			used += row[2]
 			count += 1
 		return max(1, count)
 
-	def maxTopRow(self):
+	def max_top_row(self):
 		row, used = len(self.rows), 0
-		areaHeight = self["textarea"].instance.size().height()
-		while row > 0 and used + self.rows[row - 1][2] <= areaHeight:
+		area_height = self["textarea"].instance.size().height()
+		while row > 0 and used + self.rows[row - 1][2] <= area_height:
 			row -= 1
 			used += self.rows[row][2]
 		return min(row, max(0, len(self.rows) - 1))
 
-	def showRows(self, topRow, selectLast=False):
-		self.topRow = max(0, min(topRow, self.maxTopRow()))
-		visible = self.visibleTargets()
+	def show_rows(self, top_row, select_last=False):
+		self.top_row = max(0, min(top_row, self.max_top_row()))
+		visible = self.visible_targets()
 		if self.selected not in visible:  # the selection follows the scrolling
-			self.selected = (visible[-1] if selectLast else visible[0]) if visible else None
-		selectedRow = self.targets[self.selected][0] if self.selected is not None else -1
-		areaPos = self["textarea"].instance.position()
-		areaSize = self["textarea"].instance.size()
-		for widgetNo in range(self.TEXTWIDGETS):
-			self[f"text{widgetNo}"].hide()
-		for widgetNo in range(self.PICWIDGETS):
-			self[f"pic{widgetNo}"].hide()
-			self[f"vidlabel{widgetNo}"].hide()
+			if visible:
+				self.selected = visible[-1] if select_last else visible[0]
+			else:
+				self.selected = None
+		selected_row = self.targets[self.selected][0] if self.selected is not None else -1
+		area_pos = self["textarea"].instance.position()
+		area_size = self["textarea"].instance.size()
+		for widget_no in range(self.TEXTWIDGETS):
+			self[f"text{widget_no}"].hide()
+		for widget_no in range(self.PICWIDGETS):
+			self[f"pic{widget_no}"].hide()
+			self[f"vidlabel{widget_no}"].hide()
 		self["picframe"].hide()
-		for widgetNo in range(self.CODEWIDGETS):
-			self[f"codebg{widgetNo}"].hide()
-		textNo, picNo, codeNo, posY, lines, codeStart = 0, 0, 0, 0, [], -1
+		for widget_no in range(self.CODEWIDGETS):
+			self[f"codebg{widget_no}"].hide()
+		text_no, pic_no, code_no, pos_y, lines, code_start = 0, 0, 0, 0, [], -1
 
-		def flushCode():  # background of a code block (or of its visible part)
-			nonlocal codeNo, codeStart
-			if codeStart != -1 and codeNo < self.CODEWIDGETS:
-				widget = self[f"codebg{codeNo}"]
-				codeNo += 1
-				widget.instance.resize(eSize(areaSize.width() + self.BLOCKGAP, posY - codeStart + self.BLOCKGAP // 2))
-				widget.instance.move(ePoint(areaPos.x() - self.BLOCKGAP // 2, areaPos.y() + codeStart))
+		def flush_code():  # background of a code block (or of its visible part)
+			nonlocal code_no, code_start
+			if code_start != -1 and code_no < self.CODEWIDGETS:
+				widget = self[f"codebg{code_no}"]
+				code_no += 1
+				widget.instance.resize(eSize(area_size.width() + self.BLOCKGAP, pos_y - code_start + self.BLOCKGAP // 2))
+				widget.instance.move(ePoint(area_pos.x() - self.BLOCKGAP // 2, area_pos.y() + code_start))
 				widget.show()
-			codeStart = -1
+			code_start = -1
 
-		def flushText():  # consecutive text lines share one label
-			nonlocal textNo, lines
-			if lines and textNo < self.TEXTWIDGETS:
-				widget = self[f"text{textNo}"]
-				textNo += 1
-				widget.setText("\n".join(self.formatRow(rowNo, rowType, line) for rowNo, rowType, line in lines))
-				widget.instance.resize(eSize(areaSize.width(), (len(lines) + 1) * self.lineHeight))
-				widget.instance.move(ePoint(areaPos.x(), areaPos.y() + posY - len(lines) * self.lineHeight))
+		def flush_text():  # consecutive text lines share one label
+			nonlocal text_no, lines
+			if lines and text_no < self.TEXTWIDGETS:
+				widget = self[f"text{text_no}"]
+				text_no += 1
+				widget.setText("\n".join(self.format_row(row_no, row_type, line) for row_no, row_type, line in lines))
+				widget.instance.resize(eSize(area_size.width(), (len(lines) + 1) * self.line_height))
+				widget.instance.move(ePoint(area_pos.x(), area_pos.y() + pos_y - len(lines) * self.line_height))
 				widget.show()
 			lines = []
 
-		for rowNo in range(self.topRow, self.topRow + self.visibleRows(self.topRow)):
-			rowType, data, height = self.rows[rowNo]
-			if rowType in ("code", "codehead"):
-				if codeStart == -1 or rowType == "codehead":
-					flushCode()
-					codeStart = posY
-			elif codeStart != -1:
-				flushCode()
-			if rowType != "pic":
-				lines.append((rowNo, rowType, data))
+		for row_no in range(self.top_row, self.top_row + self.visible_rows(self.top_row)):
+			row_type, data, height = self.rows[row_no]
+			if row_type in ("code", "codehead"):
+				if code_start == -1 or row_type == "codehead":
+					flush_code()
+					code_start = pos_y
+			elif code_start != -1:
+				flush_code()
+			if row_type != "pic":
+				lines.append((row_no, row_type, data))
 			else:
-				flushText()
-				mediaType, mediaIndex, width, picHeight = data
-				pixmap = self.getScaledPixmap(mediaType, mediaIndex, width, picHeight)
-				if pixmap and picNo < self.PICWIDGETS:
-					widget = self[f"pic{picNo}"]
-					widget.instance.resize(eSize(width, picHeight))
-					widget.instance.move(ePoint(areaPos.x(), areaPos.y() + posY + self.BLOCKGAP // 2))
+				flush_text()
+				media_type, media_index, width, pic_height = data
+				pixmap = self.get_scaled_pixmap(media_type, media_index, width, pic_height)
+				if pixmap and pic_no < self.PICWIDGETS:
+					widget = self[f"pic{pic_no}"]
+					widget.instance.resize(eSize(width, pic_height))
+					widget.instance.move(ePoint(area_pos.x(), area_pos.y() + pos_y + self.BLOCKGAP // 2))
 					widget.instance.setPixmap(pixmap)
 					widget.show()
-					if mediaType == "video":  # label on the thumbnail
-						label = self[f"vidlabel{picNo}"]
-						label.setText(f"\u25b6 Video {mediaIndex + 1}")
-						labelHeight = label.instance.size().height()
-						label.instance.move(ePoint(areaPos.x() + self.BLOCKGAP, areaPos.y() + posY + self.BLOCKGAP // 2 + picHeight - labelHeight - self.BLOCKGAP))
+					if media_type == "video":  # label on the thumbnail
+						label = self[f"vidlabel{pic_no}"]
+						label.setText(f"\u25b6 Video {media_index + 1}")
+						label_height = label.instance.size().height()
+						label.instance.move(ePoint(area_pos.x() + self.BLOCKGAP, area_pos.y() + pos_y + self.BLOCKGAP // 2 + pic_height - label_height - self.BLOCKGAP))
 						label.show()
-					picNo += 1
-					if rowNo == selectedRow:
+					pic_no += 1
+					if row_no == selected_row:
 						frame = self.BLOCKGAP // 2
-						self["picframe"].instance.resize(eSize(width + 2 * frame, picHeight + 2 * frame))
-						self["picframe"].instance.move(ePoint(areaPos.x() - frame, areaPos.y() + posY))
+						self["picframe"].instance.resize(eSize(width + 2 * frame, pic_height + 2 * frame))
+						self["picframe"].instance.move(ePoint(area_pos.x() - frame, area_pos.y() + pos_y))
 						self["picframe"].show()
-			posY += height
-		flushText()
-		flushCode()
-		self.updateScrollbar()
+			pos_y += height
+		flush_text()
+		flush_code()
+		self.update_scrollbar()
 
-	def updateScrollbar(self):
-		areaHeight = self["textarea"].instance.size().height()
-		totalHeight = sum(row[2] for row in self.rows)
-		if totalHeight <= areaHeight:
+	def update_scrollbar(self):
+		area_height = self["textarea"].instance.size().height()
+		total_height = sum(row[2] for row in self.rows)
+		if total_height <= area_height:
 			self["scrollbar"].hide()
 			self["scrollthumb"].hide()
 			return
-		barPos = self["scrollbar"].instance.position()
-		thumbWidth = self["scrollthumb"].instance.size().width()
-		offset = sum(row[2] for row in self.rows[:self.topRow])
-		thumbHeight = max(10, areaHeight * areaHeight // totalHeight)
-		thumbPos = min(areaHeight - thumbHeight, offset * areaHeight // totalHeight)
-		self["scrollthumb"].instance.resize(eSize(thumbWidth, thumbHeight))
-		self["scrollthumb"].instance.move(ePoint(self["scrollthumb"].instance.position().x(), barPos.y() + thumbPos))
+		bar_pos = self["scrollbar"].instance.position()
+		thumb_width = self["scrollthumb"].instance.size().width()
+		offset = sum(row[2] for row in self.rows[:self.top_row])
+		thumb_height = max(10, area_height * area_height // total_height)
+		thumb_pos = min(area_height - thumb_height, offset * area_height // total_height)
+		self["scrollthumb"].instance.resize(eSize(thumb_width, thumb_height))
+		self["scrollthumb"].instance.move(ePoint(self["scrollthumb"].instance.position().x(), bar_pos.y() + thumb_pos))
 		self["scrollbar"].show()
 		self["scrollthumb"].show()
 
-	def getScaledPixmap(self, mediaType, index, width, height):
-		key = (mediaType, index, width, height)
-		if key not in self.pixmapCache:
-			filePath = (self.imageFiles if mediaType == "image" else self.videoThumbs).get(index, "")
-			self.pixmapCache[key] = self.loadScaledPixmap(filePath, width, height)
-		return self.pixmapCache[key]
+	def get_scaled_pixmap(self, media_type, index, width, height):
+		key = (media_type, index, width, height)
+		if key not in self.pixmap_cache:
+			file_path = (self.image_files if media_type == "image" else self.video_thumbs).get(index, "")
+			self.pixmap_cache[key] = self.load_scaled_pixmap(file_path, width, height)
+		return self.pixmap_cache[key]
 
-	def handleAvatarShow(self, widget, url, filePath):
-		self.downloadAvatar(url, filePath)
-		self.showPic(widget, filePath)
+	def handle_avatar_show(self, widget, url, file_path):
+		self.download_avatar(url, file_path)
+		self.show_pic(widget, file_path)
 
-	def handleIcon(self, widget, iconUrl, callback=None):
-		iconPix = None
-		if iconUrl:
-			if iconUrl.startswith("./"):  # in case it's an plugin icon
-				filePath = join(atvglobals.AVATARPATH, iconUrl.replace("./", ""))
+	def handle_icon(self, widget, icon_url, callback=None):
+		icon_pix = None
+		if icon_url:
+			if icon_url.startswith("./"):  # in case it's an plugin icon
+				file_path = join(atvglobals.AVATAR_PATH, icon_url.replace("./", ""))
 			else:
-				fileName = f"{iconUrl[iconUrl.rfind('/') + 1:]}"
-				filePath = join(atvglobals.AVATARPATH, fileName) if fileName else join(atvglobals.AVATARPATH, "unknown.png")
-			if filePath and exists(filePath):
-				iconPix = LoadPixmap(cached=True, path=filePath)
-				self.showPic(widget, filePath)
+				file_name = f"{icon_url[icon_url.rfind("/") + 1:]}"
+				file_path = join(atvglobals.AVATAR_PATH, file_name)
+			if file_path and exists(file_path):
+				icon_pix = LoadPixmap(cached=True, path=file_path)
+				self.show_pic(widget, file_path)
 			elif callback:
-					callInThread(callback, widget, iconUrl, filePath)
-		return iconPix
+					callInThread(callback, widget, icon_url, file_path)
+		return icon_pix
 
-	def handleIconShow(self, widget, url, filePath):
-		self.downloadIcon(url, filePath)
-		self.showPic(widget, filePath)
+	def handle_icon_show(self, widget, url, file_path):
+		self.download_icon(url, file_path)
+		self.show_pic(widget, file_path)
 
-	def downloadIcon(self, url, filePath):
-		errMsg, binaryData = fparser.getBinaryData(url)
-		if errMsg:
-			print(f"[{atvglobals.MODULE_NAME}] ERROR in module 'downloadIcon': {errMsg}!")
-			errText = f"Der OpenA.TV Server ist zur Zeit nicht erreichbar.\n{errMsg}"
-			self.session.open(MessageBox, errText, MessageBox.TYPE_INFO, timeout=30, close_on_any_key=True)
+	def download_icon(self, url, file_path):
+		err_msg, binary_data = fparser.getBinaryData(url)
+		if err_msg:
+			print(f"[{atvglobals.MODULE_NAME}] ERROR in module 'downloadIcon': {err_msg}!")
+			err_text = f"Der OpenA.TV Server ist zur Zeit nicht erreichbar.\n{err_msg}"
+			self.session.open(MessageBox, err_text, MessageBox.TYPE_INFO, timeout=30, close_on_any_key=True)
 			return
-		if binaryData:
+		if binary_data:
 			try:
-				with open(filePath, "wb") as f:
-					f.write(binaryData)
-			except OSError as errMsg:
-				print(f"[{atvglobals.MODULE_NAME}] ERROR in module 'downloadIcon': {errMsg}!")
-				self.session.open(MessageBox, errMsg, MessageBox.TYPE_INFO, timeout=30, close_on_any_key=True)
-		fileParts = filePath.split(".")
-		extension = {0: "png", 1: "jpg", 3: "gif", 4: "svg", 5: "webp"}.get(detectImageType(filePath), fileParts[1])
-		if extension != fileParts[1]:  # Some avatars could be incorrectly listed in 'url' as .GIF although they are .JPG or .PNG
-			newFname = f"{fileParts[0]}.{extension}"
-			rename(filePath, newFname)  # rename with correct extension
+				with open(file_path, "wb") as f:
+					f.write(binary_data)
+			except OSError as err_msg:
+				print(f"[{atvglobals.MODULE_NAME}] ERROR in module 'downloadIcon': {err_msg}!")
+				self.session.open(MessageBox, err_msg, MessageBox.TYPE_INFO, timeout=30, close_on_any_key=True)
+		file_parts = file_path.split(".")
+		extension = {0: "png", 1: "jpg", 3: "gif", 4: "svg", 5: "webp"}.get(detectImageType(file_path), file_parts[1])
+		if extension != file_parts[1]:  # Some avatars could be incorrectly listed in 'url' as .GIF although they are .JPG or .PNG
+			new_fname = f"{file_parts[0]}.{extension}"
+			rename(file_path, new_fname)  # rename with correct extension
 
-	def getMedia(self):  # images and videos in the order of the post: [("image"|"video", url), ...]
+	def get_media(self):  # images and videos in the order of the post: [("image"|"video", url), ...]
 		order = []
-		for _, targetType, index, _ in self.targets:
-			if targetType in ("image", "video") and (targetType, index) not in order:
-				order.append((targetType, index))
+		for _, target_type, index, _ in self.targets:
+			if target_type in ("image", "video") and (target_type, index) not in order:
+				order.append((target_type, index))
 		order += [("image", index) for index in range(len(self.images)) if ("image", index) not in order]
 		order += [("video", index) for index in range(len(self.videos)) if ("video", index) not in order]
-		return order, [(targetType, self.images[index] if targetType == "image" else self.videos[index]) for targetType, index in order]
+		return order, [(target_type, self.images[index] if target_type == "image" else self.videos[index]) for target_type, index in order]
 
-	def openMedia(self, targetType="", index=-1):  # media viewer, starts with the given image/video, otherwise with the first one
-		order, media = self.getMedia()
+	def open_media(self, target_type="", index=-1):  # media viewer, starts with the given image/video, otherwise with the first one
+		order, media = self.get_media()
 		if media:
-			self.session.open(openATVImage, media, order.index((targetType, index)) if (targetType, index) in order else 0, self.threadTitle)
+			self.session.open(ATVReaderImage, media, order.index((target_type, index)) if (target_type, index) in order else 0, self.thread_title)
 
-	def keyGreen(self):
+	def key_green(self):
 		if self.ready:
 			selected = self.targets[self.selected] if self.selected is not None else ("", "", -1)
-			self.openMedia(selected[1], selected[2])
+			self.open_media(selected[1], selected[2])
 
-	def keyOk(self):
+	def key_ok(self):
 		if self.ready and self.selected is not None:
-			self.openTarget(*self.targets[self.selected][1:3])
+			self.open_target(*self.targets[self.selected][1:3])
 
-	def openTarget(self, targetType, index):
-		if targetType == "image":
-			self.openMedia(targetType, index)
+	def open_target(self, target_type, index):
+		if target_type == "image":
+			self.open_media(target_type, index)
 			return
-		if targetType == "video":
-			self.playVideo(self.videos[index], self.threadTitle, f"Video {index + 1}")
+		if target_type == "video":
+			self.play_video(self.videos[index], self.thread_title, f"Video {index + 1}")
 			return
-		if targetType == "file":
+		if target_type == "file":
 			self["headline"].setText("")  # 'bitte warten...' is shown at the same position
 			self["waiting"].startBlinking()
 			self["waiting"].show()
-			callInThread(self.downloadTextFile, self.files[index])
+			callInThread(self.download_text_file, self.files[index])
 			return
 		link = self.links[index]
 		if link["type"] == "post":
-			self.session.openWithCallback(self.keyLinkCB, openATVPost, "", link["target"], self.favMenu, self.threadLinks)
+			self.session.openWithCallback(self.key_link_cb, ATVReaderPost, "", link["target"], self.fav_menu, self.thread_links)
 		else:
-			self.session.openWithCallback(self.keyLinkCB, openATVMain, threadLinks=self.threadLinks, favlink=link["target"], favMenu=True)
+			self.session.openWithCallback(self.key_link_cb, ATVReaderMain, thread_links=self.thread_links, favlink=link["target"], fav_menu=True)
 
-	def downloadTextFile(self, entry):  # max. 8 MiB, saved as UTF-8 with its real name for the title of the log viewer
-		errMsg, data, complete = fparser.getPartialData(entry["url"], self.MAXTEXTFILE)
-		filePath = ""
-		if not errMsg and data:
+	def download_text_file(self, entry):  # max. 8 MiB, saved as UTF-8 with its real name for the title of the log viewer
+		err_msg, data, complete = fparser.getPartialData(entry["url"], self.MAXTEXTFILE)
+		file_path = ""
+		if not err_msg and data:
 			text = data.decode("utf-8", errors="replace")
 			if not complete:
 				text = text[:text.rfind("\n") + 1] if "\n" in text else text
 				text += f"\n--- Datei nach {self.MAXTEXTFILE // 1024 // 1024} MiB abgeschnitten, der Rest wird nicht angezeigt ---\n"
 			name = entry["name"].replace("/", "_").strip() or "datei.txt"
-			filePath = join(atvglobals.IMAGEPATH, "files", self.cacheName(entry["url"]), name)
+			file_path = join(atvglobals.IMAGE_PATH, "files", self.cache_name(entry["url"]), name)
 			try:
-				makedirs(dirname(filePath), exist_ok=True)
-				with open(filePath, "w", encoding="utf-8") as f:
+				makedirs(dirname(file_path), mode=0o700, exist_ok=True)
+				with open(file_path, "w", encoding="utf-8") as f:
 					f.write(text)
 			except OSError as error:
-				errMsg, filePath = str(error), ""
-		callFromThread(self.textFileLoaded, errMsg, filePath)
+				err_msg, file_path = str(error), ""
+		callFromThread(self.text_file_loaded, err_msg, file_path)
 
-	def textFileLoaded(self, errMsg, filePath):
+	def text_file_loaded(self, err_msg, file_path):
 		if self.closed:
 			return
 		self["waiting"].stopBlinking()
-		self["headline"].setText(f"THEMA: {self.threadTitle}")
-		if filePath:
-			self.session.open(LogManagerViewLog, filePath)
+		self["headline"].setText(f"THEMA: {self.thread_title}")
+		if file_path:
+			self.session.open(LogManagerViewLog, file_path)
 		else:
-			self.session.open(MessageBox, f"Die Datei konnte nicht geladen werden:\n{errMsg}", type=MessageBox.TYPE_ERROR, timeout=5, close_on_any_key=True)
+			self.session.open(MessageBox, f"Die Datei konnte nicht geladen werden:\n{err_msg}", type=MessageBox.TYPE_ERROR, timeout=5, close_on_any_key=True)
 
-	def keyLinkCB(self, home=False):
+	def key_link_cb(self, home=False):
 		if home:
 			self.close(True)
 
-	def keyYellow(self):
-		if self.favMenu:
+	def key_yellow(self):
+		if self.fav_menu:
 			self.session.open(MessageBox, "Dieses Fenster wurde bereits als Favorit geöffnet!\nUm auf die Favoritenliste zurückzukommen, bitte 2x 'Verlassen/Exit' drücken!\n", type=MessageBox.TYPE_INFO, timeout=5, close_on_any_key=True)
 		else:
-			self.session.openWithCallback(self.keyYellowCB, openATVFav, self.threadLinks)
+			self.session.openWithCallback(self.key_link_cb, ATVReaderFav, self.thread_links)
 
-	def keyYellowCB(self, home=False):
-		if home:
-			self.close(True)
-
-	def keyRed(self):
-		favname = f"BEITRAG {self.postNo} von '{self.userName}' in '{self.threadTitle}'"
-		favlink = fparser.createPostUrl(self.postId)
-		if self.favoriteExists(self.session, favname, favlink):
+	def key_red(self):
+		favname = f"BEITRAG {self.post_no} von '{self.user_name}' in '{self.thread_title}'"
+		favlink = fparser.createPostUrl(self.post_id)
+		if self.favorite_exists(self.session, favname, favlink):
 			self.session.open(MessageBox, f"ABBRUCH!\n\n'{favname}'\n\nist bereits in den Favoriten vorhanden.\n", type=MessageBox.TYPE_ERROR, timeout=5, close_on_any_key=True)
 		else:
-			self.session.openWithCallback(boundFunction(self.keyRedCB, favname, favlink), MessageBox, f"'{favname}'\n\nzu den Favoriten hinzufügen?\n", MessageBox.TYPE_YESNO, timeout=30)
+			self.session.openWithCallback(boundFunction(self.key_red_cb, favname, favlink), MessageBox, f"'{favname}'\n\nzu den Favoriten hinzufügen?\n", MessageBox.TYPE_YESNO, timeout=30)
 
-	def keyBlue(self):
+	def key_blue(self):
 		self.close(True)
 
-	def keyRedCB(self, favname, favlink, answer):
+	def key_red_cb(self, favname, favlink, answer):
 		if answer is True:
-			self.writeFavorite(self.session, favname, favlink)
+			self.write_favorite(self.session, favname, favlink)
 
-	def keyDown(self):
+	def key_down(self):
 		if self.ready:
-			if self.selected is not None and self.selected + 1 in self.visibleTargets():
+			if self.selected is not None and self.selected + 1 in self.visible_targets():
 				self.selected += 1
-				self.showRows(self.topRow)
+				self.show_rows(self.top_row)
 			else:
-				self.showRows(self.topRow + 1)
+				self.show_rows(self.top_row + 1)
 
-	def keyUp(self):
+	def key_up(self):
 		if self.ready:
-			if self.selected is not None and self.selected - 1 in self.visibleTargets():
+			if self.selected is not None and self.selected - 1 in self.visible_targets():
 				self.selected -= 1
-				self.showRows(self.topRow)
+				self.show_rows(self.top_row)
 			else:
-				self.showRows(self.topRow - 1, selectLast=True)
+				self.show_rows(self.top_row - 1, select_last=True)
 
-	def keyPageDown(self):
+	def key_page_down(self):
 		if self.ready:
-			self.showRows(self.topRow + self.visibleRows(self.topRow))
+			self.show_rows(self.top_row + self.visible_rows(self.top_row))
 
-	def keyPageUp(self):
+	def key_page_up(self):
 		if self.ready:
-			row, used = self.topRow, 0
-			areaHeight = self["textarea"].instance.size().height()
-			while row > 0 and used + self.rows[row - 1][2] <= areaHeight:
+			row, used = self.top_row, 0
+			area_height = self["textarea"].instance.size().height()
+			while row > 0 and used + self.rows[row - 1][2] <= area_height:
 				row -= 1
 				used += self.rows[row][2]
-			self.showRows(row if row < self.topRow else self.topRow - 1, selectLast=True)
+			self.show_rows(row if row < self.top_row else self.top_row - 1, select_last=True)
 
-	def keyExit(self):
+	def key_exit(self):
 		if self.ready:  # wait on thread was finished
 			self.close()
 
 
-class openATVImage(ATVhelper):
+class ATVReaderImage(ATVHelper):
 	skin = """
-	<screen name="openATVImage" position="center,center" size="1233,680" backgroundColor="#1A0F0F0F" resolution="1280,720" title=" ">
-		<ePixmap position="10,10" size="300,50" pixmap="/usr/lib/enigma2/python/Plugins/Extensions/OpenATVreader/icons/openATV_HD.png" alphatest="blend" zPosition="1" />
+	<screen name="ATVReaderImage" position="center,center" size="1233,680" backgroundColor="#1A0F0F0F" resolution="1280,720" title=" ">
+		<ePixmap position="10,10" size="300,50" pixmap="{iconspath}/openATV.png" alphatest="blend" scaleFlags="1" zPosition="1" />
 		<widget source="version" render="Label" position="290,36" size="43,21" font="Regular;16" halign="left" valign="center" foregroundColor="grey" backgroundColor="#1A0F0F0F" transparent="1" zPosition="1" />
 		<widget source="headline" render="Label" position="330,28" size="630,30" font="Regular;24" halign="left" valign="center" wrap="ellipsis" backgroundColor="#1A0F0F0F" transparent="1" zPosition="1" />
 		<widget name="waiting" position="340,29" size="750,30" font="Regular;20" halign="left" valign="bottom" backgroundColor="#1A0F0F0F" transparent="1" zPosition="2" />
-		<ePixmap position="13,66" size="1200,1" pixmap="/usr/lib/enigma2/python/Plugins/Extensions/OpenATVreader/icons/line_HD.png" zPosition="1" />
-		<widget name="picture" position="13,72" size="1200,552" alphatest="blend" transparent="1" zPosition="1" />
+		<eLabel position="13,66" size="1200,1" backgroundColor="#00C5C5C5" zPosition="1" />
+		<widget name="picture" position="13,72" size="1200,552" alphatest="blend" scaleFlags="1" transparent="1" zPosition="1" />
 		<widget source="picinfo" render="Label" position="13,300" size="1200,90" font="Regular;22" halign="center" valign="center" foregroundColor="grey" backgroundColor="#1A0F0F0F" transparent="1" zPosition="2" />
-		<ePixmap position="13,630" size="1200,1" pixmap="/usr/lib/enigma2/python/Plugins/Extensions/OpenATVreader/icons/line_HD.png" zPosition="1" />
+		<eLabel position="13,630" size="1200,1" backgroundColor="#00C5C5C5" zPosition="1" />
 		<widget source="key_page" render="Label" position="913,636" size="300,38" font="Regular;18" halign="right" valign="center" foregroundColor="grey" backgroundColor="#1A0F0F0F" transparent="1" zPosition="1" />
 	</screen>"""
 
 	def __init__(self, session, media, index=0, title=""):  # media: [("image"|"video", url), ...]
-		if atvglobals.RESOLUTION == "fHD":
-			self.skin = self.skin.replace("_HD.png", "_fHD.png")
+		self.skin = self.skin.replace(atvglobals.PLACE_HOLDER, atvglobals.ICONS_PATH)
 		Screen.__init__(self, session)
 		self.media = media
 		self.index = index
-		self.mediaTitle = title
-		self["waiting"] = BlinkingLabel("bitte warten...")
+		self.media_title = title
+		self["waiting"] = BlinkingLabel(atvglobals.PLEASE_WAIT)
 		self["version"] = StaticText(atvglobals.VERSION)
 		for widget in ["headline", "picinfo"]:
 			self[widget] = StaticText()
@@ -1109,109 +1123,111 @@ class openATVImage(ATVhelper):
 		self["picture"] = Pixmap()
 		self.area = None
 		self.closed = False
-		self["actions"] = ActionMap(["OkCancelActions", "DirectionActions"], {
-			"ok": self.keyOk,
-			"cancel": self.close,
-			"left": self.prevImage,
-			"up": self.prevImage,
-			"right": self.nextImage,
-			"down": self.nextImage
+		self["actions"] = ActionMap([
+			"OkCancelActions",
+			"DirectionActions"], {
+				"ok": self.key_ok,
+				"cancel": self.close,
+				"left": self.prev_image,
+				"up": self.prev_image,
+				"right": self.next_image,
+				"down": self.next_image
 		}, -1)
-		self.onLayoutFinish.append(self.showImage)
-		self.onClose.append(self.setClosed)
+		self.onLayoutFinish.append(self.show_image)
+		self.onClose.append(self.set_closed)
 
-	def setClosed(self):
+	def set_closed(self):
 		self.closed = True
 
-	def mediaNumber(self):  # e.g. 2 for the second video, counted separately for images and videos
-		mediaType = self.media[self.index][0]
-		return sum(1 for entry in self.media[:self.index + 1] if entry[0] == mediaType)
+	def media_number(self):  # e.g. 2 for the second video, counted separately for images and videos
+		media_type = self.media[self.index][0]
+		return sum(1 for entry in self.media[:self.index + 1] if entry[0] == media_type)
 
-	def showImage(self):
-		mediaType, url = self.media[self.index]
-		name = f"{'Video' if mediaType == 'video' else 'Bild'} {self.mediaNumber()}"
+	def show_image(self):
+		media_type, url = self.media[self.index]
+		name = f"{"Video" if media_type == "video" else "Bild"} {self.media_number()}"
 		mixed = len({entry[0] for entry in self.media}) > 1
 		self["headline"].setText(f"{name} ({self.index + 1} von {len(self.media)})" if mixed else f"{name} von {len(self.media)}")
 		self["picinfo"].setText("")
 		self["picture"].hide()
-		if mediaType == "video":
+		if media_type == "video":
 			self["waiting"].stopBlinking()
-			thumbPath = self.findVideoThumb(url)
-			if thumbPath:
-				self["headline"].setText(f"{self['headline'].getText()}  -  OK: Video abspielen")
-				self.displayImage(thumbPath)
+			thumb_path = self.find_video_thumb(url)
+			if thumb_path:
+				self["headline"].setText(f"{self["headline"].getText()}  -  OK: Video abspielen")
+				self.display_image(thumb_path)
 			else:
 				self["picinfo"].setText(f"{name}\n\nOK: Video abspielen")
 			return
-		filePath = self.findPostImage(url)
-		if filePath:
+		file_path = self.find_post_image(url)
+		if file_path:
 			self["waiting"].stopBlinking()
-			self.displayImage(filePath)
+			self.display_image(file_path)
 		else:
 			self["waiting"].startBlinking()
 			self["waiting"].show()
-			callInThread(self.downloadImage, self.index, url)
+			callInThread(self.download_image, self.index, url)
 
-	def downloadImage(self, index, url):
-		errMsg, filePath = self.downloadPostImage(url)
-		callFromThread(self.imageLoaded, index, errMsg, filePath)
+	def download_image(self, index, url):
+		err_msg, file_path = self.download_post_image(url)
+		callFromThread(self.image_loaded, index, err_msg, file_path)
 
-	def imageLoaded(self, index, errMsg, filePath):
+	def image_loaded(self, index, err_msg, file_path):
 		if self.closed or index != self.index:  # screen closed or user has already switched to another image
 			return
 		self["waiting"].stopBlinking()
-		if filePath:
-			self.displayImage(filePath)
+		if file_path:
+			self.display_image(file_path)
 		else:
-			print(f"[{atvglobals.MODULE_NAME}] ERROR in module 'downloadImage': {errMsg}!")
-			self["picinfo"].setText(f"Das Bild konnte nicht geladen werden:\n{errMsg}")
+			print(f"[{atvglobals.MODULE_NAME}] ERROR in module 'downloadImage': {err_msg}!")
+			self["picinfo"].setText(f"Das Bild konnte nicht geladen werden:\n{err_msg}")
 
-	def displayImage(self, filePath):  # scale the image to fit into the picture area (max. twice its size) and center it
+	def display_image(self, file_path):  # scale the image to fit into the picture area (max. twice its size) and center it
 		widget = self["picture"]
 		if not self.area:  # the widget gets moved & resized, so remember its skin geometry
 			pos, size = widget.instance.position(), widget.instance.size()
 			self.area = (pos.x(), pos.y(), size.width(), size.height())
-		areaX, areaY, areaWidth, areaHeight = self.area
-		width, height = self.getImageSize(filePath)
+		area_x, area_y, area_width, area_height = self.area
+		width, height = self.get_image_size(file_path)
 		pixmap = None
 		if width and height:
-			scale = min(2.0, areaWidth / width, areaHeight / height)
+			scale = min(2.0, area_width / width, area_height / height)
 			width, height = max(1, int(width * scale)), max(1, int(height * scale))
-			pixmap = self.loadScaledPixmap(filePath, width, height)
+			pixmap = self.load_scaled_pixmap(file_path, width, height)
 		if pixmap:
 			widget.instance.resize(eSize(width, height))
-			widget.instance.move(ePoint(areaX + (areaWidth - width) // 2, areaY + (areaHeight - height) // 2))
+			widget.instance.move(ePoint(area_x + (area_width - width) // 2, area_y + (area_height - height) // 2))
 			widget.instance.setPixmap(pixmap)
 			widget.show()
 		else:  # e.g. SVG: let enigma2 load and scale it
-			widget.instance.resize(eSize(areaWidth, areaHeight))
-			widget.instance.move(ePoint(areaX, areaY))
-			self.showPic(widget, filePath)
+			widget.instance.resize(eSize(area_width, area_height))
+			widget.instance.move(ePoint(area_x, area_y))
+			self.show_pic(widget, file_path)
 
-	def keyOk(self):
-		mediaType, url = self.media[self.index]
-		if mediaType == "video":
-			self.playVideo(url, self.mediaTitle, f"Video {self.mediaNumber()}")
+	def key_ok(self):
+		media_type, url = self.media[self.index]
+		if media_type == "video":
+			self.play_video(url, self.media_title, f"Video {self.media_number()}")
 		else:
 			self.close()
 
-	def prevImage(self):
+	def prev_image(self):
 		if len(self.media) > 1:
 			self.index = (self.index - 1) % len(self.media)
-			self.showImage()
+			self.show_image()
 
-	def nextImage(self):
+	def next_image(self):
 		if len(self.media) > 1:
 			self.index = (self.index + 1) % len(self.media)
-			self.showImage()
+			self.show_image()
 
 
-class openATVMain(ATVhelper):
+class ATVReaderMain(ATVHelper):
 	skin = """
-	<screen name="openATVMain" position="center,center" size="1233,680" backgroundColor="#1A0F0F0F" resolution="1280,720" title=" ">
-		<ePixmap position="10,10" size="300,50" pixmap="/usr/lib/enigma2/python/Plugins/Extensions/OpenATVreader/icons/openATV_HD.png" alphatest="blend" zPosition="1" />
+	<screen name="ATVReaderMain" position="center,center" size="1233,680" backgroundColor="#1A0F0F0F" resolution="1280,720" title=" ">
+		<ePixmap position="10,10" size="300,50" pixmap="{iconspath}/openATV.png" alphatest="blend" scaleFlags="1" zPosition="1" />
 		<widget source="version" render="Label" position="290,36" size="43,21" font="Regular;16" halign="left" valign="center" foregroundColor="grey" backgroundColor="#1A0F0F0F" transparent="1" zPosition="1" />
-		<widget source="headline" render="Label" position="330,28" size="630,30" font="Regular;24" halign="left" valign="center" wrap="ellipsis" backgroundColor="#1A0F0F0F" transparent="1" zPosition="1" />
+		<widget source="headline" render="Label" position="330,0" size="630,60" font="Regular;24" halign="left" valign="bottom" wrap="1" backgroundColor="#1A0F0F0F" transparent="1" zPosition="1" />
 		<widget name="waiting" position="340,29" size="750,30" font="Regular;20" halign="left" valign="bottom" backgroundColor="#1A0F0F0F" transparent="1" zPosition="1" />
 		<widget source="global.CurrentTime" render="Label" position="1080,6" size="130,40" font="Regular;30" noWrap="1" halign="right" valign="top" foregroundColor="#00FFFFFF" backgroundColor="#1A0F0F0F" transparent="1">
 			<convert type="ClockToText">Default</convert>
@@ -1227,7 +1243,7 @@ class openATVMain(ATVhelper):
 			<convert type="TemplatedMultiContent">
 				{"templates":
 					{"default": (80,[ # index
-						MultiContentEntryPixmapAlphaTest(pos=(0,0), size=(1200,1), png=6), # line separator
+						MultiContentEntryRectangle(pos=(0,0), size=(1200,1), backgroundColor=0x00C5C5C5, backgroundColorSelected=0x00C5C5C5), # line separator
 						MultiContentEntryText(pos=(6,2), size=(914,34), font=0, color="grey", color_sel="white", flags=RT_HALIGN_LEFT|RT_ELLIPSIS, text=0),  # theme
 						MultiContentEntryText(pos=(6,28), size=(914,32), font=1, color=0x003ca2c6, color_sel=0x00a6a6a6, flags=RT_HALIGN_LEFT, text=1),  # creation
 						MultiContentEntryText(pos=(6,52), size=(914,32), font=1, color=0x003ca2c6, color_sel=0x00a6a6a6, flags=RT_HALIGN_LEFT, text=2),  # forum
@@ -1236,10 +1252,10 @@ class openATVMain(ATVhelper):
 						MultiContentEntryText(pos=(922,54), size=(260,30), font=2, color=0x003ca2c6, color_sel=0x0092cbdf, flags=RT_HALIGN_RIGHT, text=5)  # statistic
 						]),
 						"thread": (93,[
-						MultiContentEntryPixmapAlphaTest(pos=(0,0), size=(1200,1), png=4), # line separator
+						MultiContentEntryRectangle(pos=(0,0), size=(1200,1), backgroundColor=0x00C5C5C5, backgroundColorSelected=0x00C5C5C5), # line separator
 						MultiContentEntryPixmapAlphaBlend(pos=(6,2), size=(70,70), flags=BT_HALIGN_LEFT|BT_VALIGN_CENTER|BT_SCALE|BT_KEEP_ASPECT_RATIO, png=5),  # avatar
-						MultiContentEntryPixmapAlphaBlend(pos=(9,72), size=(64,16), png=6),  # online
-						MultiContentEntryText(pos=(106,6), size=(904,80), font=1, color=0x003ca2c6, color_sel=0x0092cbdf, flags=RT_HALIGN_LEFT|RT_WRAP, text=0), # description
+						MultiContentEntryPixmapAlphaBlend(pos=(9,72), size=(64,16), png=6, flags=BT_SCALE),  # online
+						MultiContentEntryText(pos=(86,6), size=(930,80), font=1, color=0x003ca2c6, color_sel=0x0092cbdf, flags=RT_HALIGN_LEFT|RT_WRAP, text=0), # description
 						MultiContentEntryText(pos=(1022,6), size=(160,30), font=2, color=0x005fb300, color_sel=0x0088ff00, flags=RT_HALIGN_RIGHT, text=1),  # postTime
 						MultiContentEntryText(pos=(1022,30), size=(160,34), font=0, color=0x00b2b300, color_sel=0x00ffff00, flags=RT_HALIGN_RIGHT, text=2),  # user
 						MultiContentEntryText(pos=(1022,60), size=(160,30), font=2, color=0x003ca2c6, color_sel=0x0092cbdf, flags=RT_HALIGN_RIGHT, text=3)  # postcount
@@ -1249,40 +1265,40 @@ class openATVMain(ATVhelper):
 				}
 			</convert>
 		</widget>
-		<ePixmap position="13,630" size="1200,1" pixmap="/usr/lib/enigma2/python/Plugins/Extensions/OpenATVreader/icons/line_HD.png" zPosition="1" />
-		<ePixmap pixmap="/usr/lib/enigma2/python/Plugins/Extensions/OpenATVreader/icons/key_red_HD.png" position="14,636" size="26,38" alphatest="blend" />
-		<ePixmap pixmap="/usr/lib/enigma2/python/Plugins/Extensions/OpenATVreader/icons/key_green_HD.png" position="224,636" size="26,38" alphatest="blend" />
-		<ePixmap pixmap="/usr/lib/enigma2/python/Plugins/Extensions/OpenATVreader/icons/key_yellow_HD.png" position="434,636" size="26,38" alphatest="blend" />
-		<ePixmap pixmap="/usr/lib/enigma2/python/Plugins/Extensions/OpenATVreader/icons/key_blue_HD.png" position="644,636" size="26,38" alphatest="blend" />
+		<eLabel position="13,630" size="1200,1" backgroundColor="#00C5C5C5" zPosition="1" />
+		<eLabel name="button_red" position="14,636" size="10,38" backgroundColor="#00821c17,#00fe0000,vertical" zPosition="1" />
+		<eLabel name="button_green" position="224,636" size="10,38" backgroundColor="#00006600,#0024a424,vertical" zPosition="1" />
+		<eLabel name="button_yellow" position="434,636" size="10,38" backgroundColor="#007a6213,#00e6c619,vertical" zPosition="1" />
+		<eLabel name="button_blue" position="644,636" size="10,38" backgroundColor="#101093,#4040ff,vertical" zPosition="1" />
 		<widget source="key_red" render="Label" position="36,636" size="180,38" zPosition="1" valign="center" font="Regular;18" halign="left" foregroundColor="#00b3b3b3" backgroundColor="#1A0F0F0F" transparent="1" />
 		<widget source="key_green" render="Label" position="246,636" size="180,38" zPosition="1" valign="center" font="Regular;18" halign="left" foregroundColor="#00b3b3b3" backgroundColor="#1A0F0F0F" transparent="1" />
 		<widget source="key_yellow" render="Label" position="456,636" size="180,38" zPosition="1" valign="center" font="Regular;18" halign="left" foregroundColor="#00b3b3b3" backgroundColor="#1A0F0F0F" transparent="1" />
 		<widget source="key_blue" render="Label" position="666,636" size="180,38" zPosition="1" valign="center" font="Regular;18" halign="left" foregroundColor="#00b3b3b3" backgroundColor="#1A0F0F0F" transparent="1" />
-		<widget name="button_page" position="823,646" size="43,20" alphatest="blend" zPosition="1" />
+		<widget name="button_page" position="823,646" size="43,20" alphatest="blend" scaleFlags="1" zPosition="1" />
 		<widget source="key_page" render="Label" position="873,636" size="200,38" font="Regular;18" foregroundColor="grey" backgroundColor="#1A0F0F0F" transparent="1" halign="left" valign="center" />
-		<widget name="button_keypad" position="1026,643" size="35,25" alphatest="blend" zPosition="1" />
+		<widget name="button_keypad" position="1026,643" size="35,25" alphatest="blend" scaleFlags="1" zPosition="1" />
 		<widget source="key_keypad" render="Label" position="1066,636" size="200,38" font="Regular;18" foregroundColor="grey" backgroundColor="#1A0F0F0F" transparent="1" halign="left" valign="center" />
 	</screen>"""
 
-	def __init__(self, session, threadLinks=None, favlink="", favMenu=False):
-		if atvglobals.RESOLUTION == "fHD":
-			self.skin = self.skin.replace("_HD.png", "_fHD.png")
+	def __init__(self, session, thread_links=None, favlink="", fav_menu=False):
+		self.skin = self.skin.replace(atvglobals.PLACE_HOLDER, atvglobals.ICONS_PATH)
 		Screen.__init__(self, session)
-		self.threadLinks = threadLinks or []  # required when called by OpenATVFav
+		self.thread_links = thread_links or []  # required when called by ATVReaderFav
 		self.favlink = favlink
-		self.favMenu = favMenu
+		self.fav_menu = fav_menu
 		self.ready = False
-		self.threadLink, self.oldthreadLink = "", ""
-		self.currPage, self.maxPages = 1, 1
+		self.thread_link, self.old_thread_link = "", ""
+		self.curr_page, self.max_pages = 1, 1
 		self.oldmenuindex, self.menuindex, self.threadindex = 0, 0, 0
-		self.postList, self.mainTexts, self.threadTexts, self.menuPics, self.threadPics, self.avatarDLlist = [], [], [], [], [], []
-		self.skinLock = Lock()  # avatar download threads and page loads update the list concurrently
-		self.currMode = "menu"
+		self.post_list, self.main_texts, self.thread_texts = [], [], []
+		self.menu_pics, self.thread_pics, self.avatar_dl_list = [], [], []
+		self.skin_lock = Lock()  # avatar download threads and page loads update the list concurrently
+		self.curr_mode = "menu"
 		self["version"] = StaticText(atvglobals.VERSION)
-		self["waiting"] = BlinkingLabel("bitte warten...")
+		self["waiting"] = BlinkingLabel(atvglobals.PLEASE_WAIT)
 		self["waiting"].startBlinking()
 		self["waiting"].show()
-		for widget in ["headline", "button_yellow", "key_yellow", "key_blue", "pagecount", "key_page", "key_keypad"]:
+		for widget in ["headline", "key_yellow", "key_blue", "pagecount", "key_page", "key_keypad"]:
 			self[widget] = StaticText()
 		for widget in ["button_page", "button_keypad"]:
 			self[widget] = Pixmap()
@@ -1290,172 +1306,177 @@ class openATVMain(ATVhelper):
 		self["key_red"] = StaticText("Favorit hinzufügen")
 		self["key_green"] = StaticText("Aktualisieren")
 		self["menu"] = List([])
-		self["NumberActions"] = NumberActionMap(["NumberActions", "WizardActions", "ChannelSelectBaseActions", "PreviousNextActions", "ColorActions"], {
-			"ok": self.keyOk,
-			"back": self.keyExit,
-			"red": self.keyRed,
-			"green": self.keyGreen,
-			"yellow": self.keyYellow,
-			"blue": self.keyBlue,
-			"up": self.keyUp,
-			"down": self.keyDown,
-			"right": self.keyPageDown,
-			"left": self.keyPageUp,
-			"nextBouquet": self.prevPage,
-			"prevBouquet": self.nextPage,
-			"previous": self.prevPage,
-			"next": self.nextPage,
-			"0": self.gotoPage,
-			"1": self.gotoPage,
-			"2": self.gotoPage,
-			"3": self.gotoPage,
-			"4": self.gotoPage,
-			"5": self.gotoPage,
-			"6": self.gotoPage,
-			"7": self.gotoPage,
-			"8": self.gotoPage,
-			"9": self.gotoPage
-		}, -1)
-		self.checkFiles()
-		linefile = join(atvglobals.PLUGINPATH, f"icons/line_{atvglobals.RESOLUTION}.png")
-		self.linePix = LoadPixmap(cached=True, path=linefile) if exists(linefile) else None
-		statusFile = join(atvglobals.PLUGINPATH, f"icons/online_{atvglobals.RESOLUTION}.png")
-		self.online = LoadPixmap(cached=True, path=statusFile) if exists(statusFile) else None
-		statusFile = join(atvglobals.PLUGINPATH, f"icons/offline_{atvglobals.RESOLUTION}.png")
-		self.offline = LoadPixmap(cached=True, path=statusFile) if exists(statusFile) else None
-		copy2(join(atvglobals.PLUGINPATH, "icons/user_stat.png"), atvglobals.AVATARPATH)
-		copy2(join(atvglobals.PLUGINPATH, "icons/unknown.png"), atvglobals.AVATARPATH)
-		self.onLayoutFinish.append(self.layoutFinished)
+		self["NumberActions"] = NumberActionMap([
+			"NumberActions",
+			"WizardActions",
+			"ChannelSelectBaseActions",
+			"PreviousNextActions",
+			"ColorActions"], {
+				"ok": self.key_ok,
+				"back": self.key_exit,
+				"red": self.key_red,
+				"green": self.key_green,
+				"yellow": self.key_yellow,
+				"blue": self.key_blue,
+				"up": self.key_up,
+				"down": self.key_down,
+				"right": self.key_page_down,
+				"left": self.key_page_up,
+				"nextBouquet": self.prev_page,
+				"prevBouquet": self.next_page,
+				"previous": self.prev_page,
+				"next": self.next_page,
+				"0": self.goto_page,
+				"1": self.goto_page,
+				"2": self.goto_page,
+				"3": self.goto_page,
+				"4": self.goto_page,
+				"5": self.goto_page,
+				"6": self.goto_page,
+				"7": self.goto_page,
+				"8": self.goto_page,
+				"9": self.goto_page
+			}, -1)
+		self.check_files()
+		status_file = self.get_iconpath("online")
+		self.online = LoadPixmap(cached=True, path=status_file) if exists(status_file) else None
+		status_file = self.get_iconpath("offline")
+		self.offline = LoadPixmap(cached=True, path=status_file) if exists(status_file) else None
+		copy2(join(atvglobals.ICONS_PATH, "user_stat.png"), atvglobals.AVATAR_PATH)
+		copy2(join(atvglobals.ICONS_PATH, "unknown.png"), atvglobals.AVATAR_PATH)
+		self.onLayoutFinish.append(self.layout_finished)
 
-	def layoutFinished(self):
-		errMsg = fparser.checkServerStatus()
-		if errMsg:
-			self.terminateTimer = eTimer()  # delayed in order to avoid E2 modal open screen error
-			self.terminateTimer.callback.append(boundFunction(self.terminatePlugin, errMsg))
-			self.terminateTimer.start(200, True)
+	def layout_finished(self):
+		err_msg = fparser.checkServerStatus()
+		if err_msg:
+			self.terminate_timer = eTimer()  # delayed in order to avoid E2 modal open screen error
+			self.terminate_timer.callback.append(boundFunction(self.terminate_plugin, err_msg))
+			self.terminate_timer.start(200, True)
 		else:
-			self.showPic(self["button_page"], join(atvglobals.PLUGINPATH, f"icons/key_updown_{atvglobals.RESOLUTION}.png"), show=False, scale=False)
-			self.showPic(self["button_keypad"], join(atvglobals.PLUGINPATH, f"icons/keypad_{atvglobals.RESOLUTION}.png"), show=False, scale=False)
-			self.updateYellowButton()
-			if self.favlink or self.threadLink and self.threadLinks:
-				callInThread(self.makeThread, self.displayHTMLerror)
+			self.show_pic(self["button_page"], self.get_iconpath("key_updown"), show=False)
+			self.show_pic(self["button_keypad"], self.get_iconpath("keypad"), show=False)
+			self.update_yellow_button()
+			if self.favlink or self.thread_link and self.thread_links:
+				callInThread(self.make_thread, self.display_html_error)
 			else:
-				callInThread(self.makeLatest, self.displayHTMLerror)
+				callInThread(self.make_latest, self.display_html_error)
 
-	def terminatePlugin(self, errMsg):
-		self.displayHTMLerror(errMsg)
-		self.keyExit()
+	def terminate_plugin(self, err_msg):
+		self.display_html_error(err_msg)
+		self.key_exit()
 
-	def displayHTMLerror(self, errMsg=""):
-		if errMsg:
-			self.session.open(MessageBox, f"Fehler beim Zugriff auf die Forumsseite:\n\n{errMsg}\n\n", type=MessageBox.TYPE_ERROR, timeout=5, close_on_any_key=True)
+	def display_html_error(self, err_msg=""):
+		if err_msg:
+			self.session.open(MessageBox, f"Fehler beim Zugriff auf die Forumsseite:\n\n{err_msg}\n\n", type=MessageBox.TYPE_ERROR, timeout=5, close_on_any_key=True)
 
-	def makeLatest(self, errorCallBack, index=None):
+	def make_latest(self, error_call_back, index=None):
 		self["menu"].style = "default"
 		self["menu"].updateList([])
-		self["waiting"].setText("bitte warten...")
+		self["waiting"].setText(atvglobals.PLEASE_WAIT)
 		self["waiting"].startBlinking()
 		self["waiting"].show()
 		self["headline"].setText("")
 		self["pagecount"].setText("")
 		self["key_blue"].setText("")
-		self.currMode = "menu"
+		self.curr_mode = "menu"
 		self.oldmenuindex = 0
-		self.menuPics, self.mainTexts, self.threadLinks = [], [], []
-		self.threadLink = ""
+		self.menu_pics = []
+		self.main_texts = []
+		self.thread_links = []
+		self.thread_link = ""
 		self.ready = False
-		userList = []
-		for startPage in range(5):  # load the first five pages only
-			errMsg, latestDict = fparser.parseLatest(int(startPage * atvglobals.POSTSPERMAIN))
-			if errMsg:
-				errorCallBack(errMsg=errMsg)
-			for post in latestDict.get("threads", []):
-				userName = post.get("userName", "")
-				if userName not in userList:
-					userList.append(userName)
+		user_list = []
+		for start_page in range(5):  # load the first five pages only
+			err_msg, latest_dict = fparser.parseLatest(int(start_page * atvglobals.POSTSPERMAIN))
+			if err_msg:
+				error_call_back(err_msg=err_msg)
+			for post in latest_dict.get("threads", []):
+				user_name = post.get("userName", "")
+				if user_name not in user_list:
+					user_list.append(user_name)
 				title = post.get("title", "")
-				sourceLine = post.get("sourceLine", "") or "neues Thema erstellt"
-				if "» in" in sourceLine:
-					creation, forum = sourceLine.split("» in")
+				source_line = post.get("sourceLine", "") or "neues Thema erstellt"
+				if "» in" in source_line:
+					creation, forum = source_line.split("» in")
 					forum = f"in {forum}"
 				else:
 					creation, forum = "", ""
-				latestLine = post.get("latestLine", "")
-				postTime = latestLine[latestLine.find("« ") + 2:] or "{kein Datum}"
+				latest_line = post.get("latestLine", "")
+				post_time = latest_line[latest_line.find("« ") + 2:] or "{kein Datum}"
 				views, posts = post.get("views", ""), post.get("posts", "")
 				stats = f"{views}, {posts}"
-				postsInt = posts.replace(" Antworten", "")
-				postsInt = int(postsInt) if postsInt.isdigit() else 0
-				threadId = post.get("threadId", "")
-				self.mainTexts.append([title, creation, forum, postTime, userName, stats])
-				self.menuPics.append([None, False])  # 'avatar' and 'online' are not available on starting page
-				startPage = postsInt // atvglobals.POSTSPERTHREAD * atvglobals.POSTSPERTHREAD
-				self.threadLinks.append(fparser.createThreadUrl(threadId, startPage if threadId else 0))
-				self.updateSkin()
-		userList = ", ".join(userList)
-		userList = f"{userList[:200]}…" if len(userList) > 200 or userList.endswith(",") else userList
-		self.mainTexts.append(["beteiligte Benutzer", userList, "", "", "", ""])
-		self.menuPics.append(["./user_stat.png", False])
+				posts_int = posts.replace(" Antworten", "")
+				posts_int = int(posts_int) if posts_int.isdigit() else 0
+				thread_id = post.get("threadId", "")
+				self.main_texts.append([title, creation, forum, post_time, user_name, stats])
+				self.menu_pics.append([None, False])  # 'avatar' and 'online' are not available on starting page
+				start_page = posts_int // atvglobals.POSTSPERTHREAD * atvglobals.POSTSPERTHREAD
+				self.thread_links.append(fparser.createThreadUrl(thread_id, start_page if thread_id else 0))
+				self.update_skin()
+		user_list = ", ".join(user_list)
+		user_list = f"{user_list[:200]}…" if len(user_list) > 200 or user_list.endswith(",") else user_list
+		self.main_texts.append(["beteiligte Benutzer", user_list, "", "", "", ""])
+		self.menu_pics.append(["./user_stat.png", False])
 		self["waiting"].stopBlinking()
 		self["headline"].setText("aktuelle Themen")
 		self.ready = True
-		self.updateSkin()
+		self.update_skin()
 		if index:
 			self["menu"].setCurrentIndex(index)
 
-	def makeThread(self, errorCallBack, index=None, movetoend=False):
-		self.currMode = "thread"
+	def make_thread(self, error_call_back, index=None, movetoend=False):
+		self.curr_mode = "thread"
 		self["menu"].style = "thread"
 		self["menu"].updateList([])
-		self["waiting"].setText("bitte warten...")
+		self["waiting"].setText(atvglobals.PLEASE_WAIT)
 		self["waiting"].startBlinking()
 		self["waiting"].show()
 		self["headline"].setText("")
 		self["key_blue"].setText("Startmenu")
-		with self.skinLock:
-			self.postList, self.threadPics, self.threadTexts = [], [], []
+		with self.skin_lock:
+			self.post_list, self.thread_pics, self.thread_texts = [], [], []
 		self.ready = False
-		errMsg, threadDict = fparser.parseThread(threadUrl=self.favlink if self.favlink else self.threadLink)
-		if errMsg:
-			errorCallBack(errMsg=errMsg)
-		threadTitle = threadDict.get("threadTitle", "{kein Titel gefunden}")
-		self.currPage, self.maxPages = threadDict.get("currPage", 1), threadDict.get("maxPages", 1)
-		threadId = threadDict.get("threadId")
-		if threadId:  # keep the link of the current page, so paging & refresh also work for favorites and linked threads
-			self.threadLink = fparser.createThreadUrl(threadId, (self.currPage - 1) * atvglobals.POSTSPERTHREAD)
+		err_msg, thread_dict = fparser.parseThread(threadUrl=self.favlink if self.favlink else self.thread_link)
+		if err_msg:
+			error_call_back(err_msg=err_msg)
+		thread_title = thread_dict.get("threadTitle", "{kein Titel gefunden}")
+		self.curr_page, self.max_pages = thread_dict.get("currPage", 1), thread_dict.get("maxPages", 1)
+		thread_id = thread_dict.get("threadId")
+		if thread_id:  # keep the link of the current page, so paging & refresh also work for favorites and linked threads
+			self.thread_link = fparser.createThreadUrl(thread_id, (self.curr_page - 1) * atvglobals.POSTSPERTHREAD)
 		self["waiting"].stopBlinking()
-		self["headline"].setText(f"THEMA: {threadTitle}")
-		self["pagecount"].setText(f"Seite {self.currPage} von {self.maxPages}")
+		self["headline"].setText(f"THEMA: {thread_title}")
+		self["pagecount"].setText(f"Seite {self.curr_page} von {self.max_pages}")
 		# build the lists locally first: avatar download threads call 'updateSkin' meanwhile and must never see half-filled lists
-		postList, threadPics, threadTexts, avatarUrls = [], [], [], []
-		for post in threadDict.get("posts", []):
-			postId, postNo, online = post.get("postId", ""), post.get("postNumber", ""), post.get("online", "")
-			avatarUrl = post.get("avatarUrl", "")
-			avatarUrls.append(avatarUrl)
-			userName = post.get("userName", "")
-			if "gelöschter benutzer" in userName.lower():
-				userName = "{gelöscht}"
-			postCnt = post.get("postsCounter", "0")
-			postTime = post.get("postTime", "{kein Datum/Uhrzeit}")
-			shortCont = post.get("shortContent", "")
-			shortCont = f"{postNo}: {shortCont[:280]}{shortCont[280:shortCont.find(' ', 280)]}…" if len(shortCont) > 280 else f"{postNo}: {shortCont}"
-			threadTexts.append([shortCont, postTime, userName, postCnt])
-			threadPics.append([avatarUrl, online])
-			postList.append((threadTitle, postId, postNo, avatarUrl, online, userName))
-		userList = ", ".join(threadDict.get("user", []))
-		userList = f"beteiligte Benutzer\n{userList[:200]}…" if len(userList) > 200 or userList.endswith(",") else f"beteiligte Benutzer\n{userList}"
-		threadTexts.append([userList, "", "", ""])
-		threadPics.append(["./user_stat.png", False])
-		with self.skinLock:
-			self.postList, self.threadPics, self.threadTexts = postList, threadPics, threadTexts
-		for avatarUrl in avatarUrls:
-			self.handleAvatar(None, avatarUrl, callback=self.handleAvatarUpdate)  # trigger download & update of avatar
+		post_list, thread_pics, thread_texts, avatar_urls = [], [], [], []
+		for post in thread_dict.get("posts", []):
+			post_id, post_no, online = post.get("postId", ""), post.get("postNumber", ""), post.get("online", "")
+			avatar_url = post.get("avatarUrl", "")
+			avatar_urls.append(avatar_url)
+			user_name = post.get("userName", "")
+			if "gelöschter benutzer" in user_name.lower():
+				user_name = "{gelöscht}"
+			post_cnt = post.get("postsCounter", "0")
+			post_time = post.get("postTime", "{kein Datum/Uhrzeit}")
+			short_cont = post.get("shortContent", "")
+			short_cont = f"{post_no}: {short_cont[:280]}{short_cont[280:short_cont.find(" ", 280)]}…" if len(short_cont) > 280 else f"{post_no}: {short_cont}"
+			thread_texts.append([short_cont, post_time, user_name, post_cnt])
+			thread_pics.append([avatar_url, online])
+			post_list.append((thread_title, post_id, post_no, avatar_url, online, user_name))
+		user_list = ", ".join(thread_dict.get("user", []))
+		user_list = f"beteiligte Benutzer\n{user_list[:200]}…" if len(user_list) > 200 or user_list.endswith(",") else f"beteiligte Benutzer\n{user_list}"
+		thread_texts.append([user_list, "", "", ""])
+		thread_pics.append(["./user_stat.png", False])
+		with self.skin_lock:
+			self.post_list, self.thread_pics, self.thread_texts = post_list, thread_pics, thread_texts
+		for avatar_url in avatar_urls:
+			self.handle_avatar(None, avatar_url, callback=self.handle_avatar_update)  # trigger download & update of avatar
 		self.ready = True
-		self.updateSkin()
-		if self.favMenu and self.favlink:
+		self.update_skin()
+		if self.fav_menu and self.favlink:
 			favid = parse_qs(urlparse(self.favlink).query)["p"][0] if "p=" in self.favlink else ""
-			hitlist = [item for item in self.postList if item[1] == favid]
-			index = self.postList.index(hitlist[0]) if hitlist else 0
+			hitlist = [item for item in self.post_list if item[1] == favid]
+			index = self.post_list.index(hitlist[0]) if hitlist else 0
 			self.favlink = ""
 		if index:
 			self["menu"].setCurrentIndex(index)
@@ -1463,22 +1484,19 @@ class openATVMain(ATVhelper):
 			self["menu"].goBottom()
 			self["menu"].goLineUp()  # last entry is always the summary 'beteiligte Benutzer'
 
-	def updateSkin(self):
-		with self.skinLock:  # serialize concurrent calls, otherwise an outdated (shorter) list could overwrite the complete one
-			skinPix = []
-			for menuPic in self.menuPics if self.currMode == "menu" else self.threadPics:
-				if self.currMode == "thread":
-					avatarPix, _ = self.handleAvatar(None, menuPic[0])
-					statuspix = self.online if menuPic[1] else self.offline
-				else:
-					avatarPix = None
-					statuspix = None
-				skinPix.append([self.linePix, avatarPix, statuspix])
-			skinlist = []
-			for menulist, pixlist in zip(self.mainTexts if self.currMode == "menu" else self.threadTexts, skinPix):
-				skinlist.append(tuple(menulist + pixlist))
+	def update_skin(self):
+		with self.skin_lock:  # serialize concurrent calls, otherwise an outdated (shorter) list could overwrite the complete one
+			if self.curr_mode == "thread":
+				skin_pix = []
+				for menu_pic in self.thread_pics:
+					avatar_pix, _ = self.handle_avatar(None, menu_pic[0])
+					statuspix = self.online if menu_pic[1] else self.offline
+					skin_pix.append([None, avatar_pix, statuspix])
+				skinlist = [tuple(text + pixlist) for text, pixlist in zip(self.thread_texts, skin_pix)]
+			else:
+				skinlist = [tuple(text + [None, None, None]) for text in self.main_texts]
 			self["menu"].updateList(skinlist)
-		if self.currMode == "thread" and self.maxPages > 1:
+		if self.curr_mode == "thread" and self.max_pages > 1:
 			self["button_page"].show()
 			self["button_keypad"].show()
 			self["key_page"].setText("Seite vor/zurück")
@@ -1489,172 +1507,172 @@ class openATVMain(ATVhelper):
 			self["key_page"].setText("")
 			self["key_keypad"].setText("")
 
-	def updateYellowButton(self):
-		if self.favMenu:
+	def update_yellow_button(self):
+		if self.fav_menu:
 			self["key_yellow"].setText("")
 		else:
 			self["key_yellow"].setText("Favoriten aufrufen")
 
-	def handleAvatarUpdate(self, widget, url, filePath):  # don't remove 'widget' here
-		self.downloadAvatar(url, filePath)
-		self.updateSkin()
+	def handle_avatar_update(self, widget, url, file_path):  # don't remove 'widget' here
+		self.download_avatar(url, file_path)
+		self.update_skin()
 
-	def keyOk(self):
+	def key_ok(self):
 		current = self["menu"].getCurrentIndex()
-		if self.currMode == "menu" and len(self.threadLinks) > current:
-			self.threadLink = self.threadLinks[current]
-			if self.threadLink:
+		if self.curr_mode == "menu" and len(self.thread_links) > current:
+			self.thread_link = self.thread_links[current]
+			if self.thread_link:
 				self.oldmenuindex = current
-				callInThread(self.makeThread, self.displayHTMLerror, movetoend=True)
+				callInThread(self.make_thread, self.display_html_error, movetoend=True)
 		else:
-			if current < len(self.postList):
-				postDetails = self.postList[current]
-				if postDetails:
-					# postList: (threadTitle, postId, postNo, avatarUrl, online, userName)
-					self.session.openWithCallback(self.keyOkCB, openATVPost, postDetails[0], postDetails[1], self.favMenu, self.threadLinks)
+			if current < len(self.post_list):
+				post_details = self.post_list[current]
+				if post_details:
+					# post_list: (threadTitle, postId, postNo, avatarUrl, online, userName)
+					self.session.openWithCallback(self.key_ok_cb, ATVReaderPost, post_details[0], post_details[1], self.fav_menu, self.thread_links)
 
-	def keyOkCB(self, home=False):
+	def key_ok_cb(self, home=False):
 		if home:
 			self["menu"].updateList([])
-			callInThread(self.makeLatest, self.displayHTMLerror)
+			callInThread(self.make_latest, self.display_html_error)
 
-	def keyExit(self):
-		if self.currMode == "menu":
-			if exists(atvglobals.AVATARPATH):
-				rmtree(atvglobals.AVATARPATH)
+	def key_exit(self):
+		if self.curr_mode == "menu":
+			if exists(atvglobals.AVATAR_PATH):
+				rmtree(atvglobals.AVATAR_PATH)
 			self.close()
-		if self.currMode == "thread":
-			if self.favMenu:
-				self.favMenu = False
+		if self.curr_mode == "thread":
+			if self.fav_menu:
+				self.fav_menu = False
 				self.favlink = ""
 				self.close()
 			else:
-				self.switchToMenuview()
+				self.switch_to_menuview()
 
-	def keyRed(self):
-		favname, favlink = self.makeFavdata()
-		if self.favoriteExists(self.session, favname, favlink):
+	def key_red(self):
+		favname, favlink = self.make_favdata()
+		if self.favorite_exists(self.session, favname, favlink):
 			self.session.open(MessageBox, f"ABBRUCH!\n\n'{favname}'\n\nist bereits in den Favoriten vorhanden.\n", type=MessageBox.TYPE_ERROR, timeout=5, close_on_any_key=True)
 		else:
-			self.session.openWithCallback(boundFunction(self.keyRedCB, favname, favlink), MessageBox, f"'{favname}'\n\nzu den Favoriten hinzufügen?\n", MessageBox.TYPE_YESNO, timeout=30)
+			self.session.openWithCallback(boundFunction(self.key_red_cb, favname, favlink), MessageBox, f"'{favname}'\n\nzu den Favoriten hinzufügen?\n", MessageBox.TYPE_YESNO, timeout=30)
 
-	def keyRedCB(self, favname, favlink, answer):
+	def key_red_cb(self, favname, favlink, answer):
 		if answer is True:
-			self.writeFavorite(self.session, favname, favlink)
+			self.write_favorite(self.session, favname, favlink)
 
-	def keyGreen(self):
+	def key_green(self):
 		if self.ready:
-			if self.currMode == "menu":
+			if self.curr_mode == "menu":
 				self.menuindex = self["menu"].getCurrentIndex()
 				self["menu"].updateList([])
-				callInThread(self.makeLatest, self.displayHTMLerror, index=self.menuindex)
-			elif self.threadLink:
+				callInThread(self.make_latest, self.display_html_error, index=self.menuindex)
+			elif self.thread_link:
 				self.threadindex = self["menu"].getCurrentIndex()
 				self["menu"].updateList([])
-				callInThread(self.makeThread, self.displayHTMLerror, index=self.threadindex)
+				callInThread(self.make_thread, self.display_html_error, index=self.threadindex)
 
-	def keyYellow(self):
-		if self.favMenu:
+	def key_yellow(self):
+		if self.fav_menu:
 			self.session.open(MessageBox, "Dieses Fenster wurde bereits als Favorit geöffnet!\nUm auf die Favoritenliste zurückzukommen, bitte 1x 'Verlassen/Exit' drücken!\n", timeout=5, type=MessageBox.TYPE_INFO, close_on_any_key=True)
 		else:
-			self.favMenu = True
-			self.oldthreadLink = self.threadLink
-			self.session.openWithCallback(self.keyYellowCB, openATVFav, self.threadLinks)
+			self.fav_menu = True
+			self.old_thread_link = self.thread_link
+			self.session.openWithCallback(self.key_yellow_cb, ATVReaderFav, self.thread_links)
 
-	def keyYellowCB(self, home=False):
-		self.favMenu = False
+	def key_yellow_cb(self, home=False):
+		self.fav_menu = False
 		self.favlink = ""
-		self.threadLink = self.oldthreadLink
-		self.updateYellowButton()
+		self.thread_link = self.old_thread_link
+		self.update_yellow_button()
 		if home:
 			self["menu"].updateList([])
-			callInThread(self.makeLatest, self.displayHTMLerror)
+			callInThread(self.make_latest, self.display_html_error)
 
-	def keyBlue(self):
-		if self.favMenu:
+	def key_blue(self):
+		if self.fav_menu:
 			self.close(True)
-		if self.currMode == "thread":
-			self.switchToMenuview()
+		if self.curr_mode == "thread":
+			self.switch_to_menuview()
 
-	def switchToMenuview(self):
-		self.currMode = "menu"
+	def switch_to_menuview(self):
+		self.curr_mode = "menu"
 		self["menu"].style = "default"
 		self["headline"].setText("aktuelle Themen")
 		self["pagecount"].setText("")
-		self.updateSkin()
+		self.update_skin()
 		self["menu"].setCurrentIndex(self.oldmenuindex)
 
-	def makeFavdata(self):
+	def make_favdata(self):
 		favname, favlink = "", ""
 		curridx = self["menu"].getCurrentIndex()
-		if self.currMode == "menu" and self.mainTexts:
-			favname = f"THEMA: {self.mainTexts[curridx][0]}"
-			favlink = self.threadLinks[curridx]  # threadLink, e.g. https://www.opena.tv/viewtopic.php?t=66608&start=0
-		elif self.currMode == "thread" and self.postList:
-			favname = f"BEITRAG {self.postList[curridx][2]} von '{self.postList[curridx][5]} 'in '{self.postList[curridx][0]}'"
-			favlink = fparser.createPostUrl(self.postList[curridx][1])
+		if self.curr_mode == "menu" and self.main_texts:
+			favname = f"THEMA: {self.main_texts[curridx][0]}"
+			favlink = self.thread_links[curridx]  # threadLink, e.g. https://www.opena.tv/viewtopic.php?t=66608&start=0
+		elif self.curr_mode == "thread" and self.post_list:
+			favname = f"BEITRAG {self.post_list[curridx][2]} von '{self.post_list[curridx][5]} 'in '{self.post_list[curridx][0]}'"
+			favlink = fparser.createPostUrl(self.post_list[curridx][1])
 		return favname, favlink
 
-	def keyDown(self):
+	def key_down(self):
 		self["menu"].down()
 
-	def keyUp(self):
+	def key_up(self):
 		self["menu"].up()
 
-	def keyPageDown(self):
+	def key_page_down(self):
 		self["menu"].pageDown()
 
-	def keyPageUp(self):
+	def key_page_up(self):
 		self["menu"].pageUp()
 
-	def nextPage(self):
-		if self.currMode == "menu":
-			self.keyPageDown()
-		elif self.currMode == "thread" and self.currPage < self.maxPages:
-			self.currPage += 1
+	def next_page(self):
+		if self.curr_mode == "menu":
+			self.key_page_down()
+		elif self.curr_mode == "thread" and self.curr_page < self.max_pages:
+			self.curr_page += 1
 			# use url of previous entry when 'beteiligte Benutzer'
-			threadLink = self.threadLink if self.threadLink else self.threadLinks[self["menu"].getCurrentIndex() - 1]
-			threadid = parse_qs(urlparse(threadLink).query)["t"][0] if "t=" in threadLink else ""
+			thread_link = self.thread_link if self.thread_link else self.thread_links[self["menu"].getCurrentIndex() - 1]
+			threadid = parse_qs(urlparse(thread_link).query)["t"][0] if "t=" in thread_link else ""
 			if threadid:
-				self.threadLink = fparser.createThreadUrl(threadid, (self.currPage - 1) * atvglobals.POSTSPERTHREAD)
-				callInThread(self.makeThread, self.displayHTMLerror)
+				self.thread_link = fparser.createThreadUrl(threadid, (self.curr_page - 1) * atvglobals.POSTSPERTHREAD)
+				callInThread(self.make_thread, self.display_html_error)
 
-	def prevPage(self):
-		if self.currMode == "menu":
-			self.keyPageUp()
-		elif self.currMode == "thread" and self.currPage > 1:
-			self.currPage -= 1
+	def prev_page(self):
+		if self.curr_mode == "menu":
+			self.key_page_up()
+		elif self.curr_mode == "thread" and self.curr_page > 1:
+			self.curr_page -= 1
 			# use url of previous entry when 'beteiligte Benutzer'
-			threadLink = self.threadLink if self.threadLink else self.threadLinks[self["menu"].getCurrentIndex() - 1]
-			threadid = parse_qs(urlparse(threadLink).query)["t"][0] if "t=" in threadLink else ""
+			thread_link = self.thread_link if self.thread_link else self.thread_links[self["menu"].getCurrentIndex() - 1]
+			threadid = parse_qs(urlparse(thread_link).query)["t"][0] if "t=" in thread_link else ""
 			if threadid:
-				self.threadLink = fparser.createThreadUrl(threadid, (self.currPage - 1) * atvglobals.POSTSPERTHREAD)
-				callInThread(self.makeThread, self.displayHTMLerror, movetoend=True)
+				self.thread_link = fparser.createThreadUrl(threadid, (self.curr_page - 1) * atvglobals.POSTSPERTHREAD)
+				callInThread(self.make_thread, self.display_html_error, movetoend=True)
 
-	def gotoPage(self, number):
-		if self.currMode == "thread":
-			self.session.openWithCallback(self.getKeypad, getNumber, number)
+	def goto_page(self, number):
+		if self.curr_mode == "thread":
+			self.session.openWithCallback(self.get_keypad, GetNumber, number)
 
-	def getKeypad(self, number):
+	def get_keypad(self, number):
 		if number:
-			if number > self.maxPages:
-				number = self.maxPages
+			if number > self.max_pages:
+				number = self.max_pages
 				self.session.open(MessageBox, f"\nEs sind nur {number} Seiten verfügbar, daher wird die letzte Seite aufgerufen.", MessageBox.TYPE_INFO, timeout=2, close_on_any_key=True)
-			if self.currMode == "thread" and self.threadLink:
-				threadid = parse_qs(urlparse(self.threadLink).query)["t"][0] if "t=" in self.threadLink else ""
+			if self.curr_mode == "thread" and self.thread_link:
+				threadid = parse_qs(urlparse(self.thread_link).query)["t"][0] if "t=" in self.thread_link else ""
 				if threadid:
-					self.threadLink = fparser.createThreadUrl(threadid, (number - 1) * atvglobals.POSTSPERTHREAD)
-					callInThread(self.makeThread, self.displayHTMLerror)
+					self.thread_link = fparser.createThreadUrl(threadid, (number - 1) * atvglobals.POSTSPERTHREAD)
+					callInThread(self.make_thread, self.display_html_error)
 
-	def checkFiles(self):
+	def check_files(self):
 		try:
-			if not exists(atvglobals.AVATARPATH):
-				makedirs(atvglobals.AVATARPATH)
-		except OSError as errMsg:
-			self.session.open(MessageBox, f"Dateipfad für Avatare konnte nicht neu angelegt werden:\n'{errMsg}'", type=MessageBox.TYPE_INFO, timeout=2, close_on_any_key=True)
+			if not exists(atvglobals.AVATAR_PATH):
+				makedirs(atvglobals.AVATAR_PATH, mode=0o700)
+		except OSError as err_msg:
+			self.session.open(MessageBox, f"Dateipfad für Avatare konnte nicht neu angelegt werden:\n'{err_msg}'", type=MessageBox.TYPE_INFO, timeout=2, close_on_any_key=True)
 		if not exists(atvglobals.FAVORITEN):
 			try:
 				with open(atvglobals.FAVORITEN, "w"):
 					pass  # write empty file
-			except OSError as errMsg:
-				self.session.open(MessageBox, f"Favoriten konnten nicht neu angelegt werden:\n'{errMsg}'", type=MessageBox.TYPE_INFO, timeout=2, close_on_any_key=True)
+			except OSError as err_msg:
+				self.session.open(MessageBox, f"Favoriten konnten nicht neu angelegt werden:\n'{err_msg}'", type=MessageBox.TYPE_INFO, timeout=2, close_on_any_key=True)
